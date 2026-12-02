@@ -7,7 +7,12 @@ import { AuthRequest, optionalAuth, requireAuth, requireAdmin } from '../middlew
 import { orderLimiter } from '../middleware/rateLimiter';
 import { securityLog } from '../middleware/logger';
 import { emitAdminEvent } from '../realtime/adminEvents';
-import { syncOrderToFirestore, syncInventoryToFirestore } from '../services/firestoreSync';
+import {
+  syncOrderToFirestore,
+  syncInventoryToFirestore,
+  syncUserProfileToFirestore,
+} from '../services/firestoreSync';
+import { hydrateUserFromFirestoreIfNeeded } from './authHelpers';
 
 const router = Router();
 
@@ -75,6 +80,8 @@ type OrderStatus =
 // Extended order type with tracking
 interface ExtendedOrder extends Order {
   userId?: number;
+  userEmail?: string;
+  firebaseUid?: string;
   status: OrderStatus;
   statusHistory: Array<{
     status: OrderStatus;
@@ -163,6 +170,13 @@ const syncOrderWithUserHistory = (order: ExtendedOrder) => {
   );
   if (!user) return;
 
+  if (!order.userEmail && user.email) {
+    order.userEmail = user.email.trim().toLowerCase();
+  }
+  if (!order.firebaseUid && (user.firebaseUid || user.socialProviderId)) {
+    order.firebaseUid = user.firebaseUid || user.socialProviderId;
+  }
+
   if (!user.orderHistory) {
     user.orderHistory = [];
   }
@@ -173,6 +187,8 @@ const syncOrderWithUserHistory = (order: ExtendedOrder) => {
   } else {
     user.orderHistory.unshift({ ...order });
   }
+  user.updatedAt = new Date().toISOString();
+  syncUserProfileToFirestore(user).catch(() => {});
 };
 
 // Helper function to send email
@@ -208,13 +224,13 @@ async function sendOrderEmail(order: ExtendedOrder) {
         <p><strong>Order ID:</strong> ${order.orderId}</p>
         <p><strong>Date:</strong> ${new Date(order.date).toLocaleString()}</p>
         <p><strong>Status:</strong> <span style="background-color: #e0f2fe; color: #0369a1; padding: 2px 8px; border-radius: 9999px;">${order.status}</span></p>
-        
+
         <h3 style="border-bottom: 2px solid #ddd; padding-bottom: 5px;">Customer Details</h3>
         <p><strong>Name:</strong> ${order.shippingAddress?.name || 'N/A'}</p>
         <p><strong>Phone:</strong> ${order.shippingAddress?.phone || 'N/A'}</p>
         <p><strong>Address:</strong> ${order.shippingAddress?.address || 'N/A'}</p>
         ${order.shippingAddress?.city ? `<p><strong>City:</strong> ${order.shippingAddress.city}</p>` : ''}
-        
+
         <h3 style="border-bottom: 2px solid #ddd; padding-bottom: 5px;">Order Items</h3>
         <table style="width: 100%; border-collapse: collapse; margin-bottom: 20px;">
           <thead>
@@ -243,12 +259,12 @@ async function sendOrderEmail(order: ExtendedOrder) {
               .join('')}
           </tbody>
         </table>
-        
+
         <div style="background-color: #f9fafb; padding: 20px; border-radius: 8px;">
           <h3 style="margin-top: 0;">Total Amount: <span style="color: #f97316;">৳${order.total}</span></h3>
           <p style="margin-bottom: 0;"><strong>Payment Method:</strong> ${order.paymentMethod || 'Cash on Delivery'}</p>
         </div>
-        
+
         <div style="margin-top: 30px; font-size: 0.8em; color: #888; text-align: center;">
           <p>This is an automated notification from PetBhai System.</p>
         </div>
@@ -397,9 +413,20 @@ router.post('/', orderLimiter, optionalAuth, async (req: AuthRequest, res) => {
     const orderId = generateOrderId();
     const now = new Date().toISOString();
 
+    const matchedOrderUser = resolvedUserId
+      ? db.users.find(
+          (u) => Number(u.id) === Number(resolvedUserId) || String(u.id) === String(resolvedUserId)
+        )
+      : undefined;
+
     const newOrder: ExtendedOrder = {
       ...orderData,
       userId: resolvedUserId ? Number(resolvedUserId) : undefined,
+      userEmail:
+        matchedOrderUser?.email?.trim().toLowerCase() ||
+        req.user?.email?.trim().toLowerCase() ||
+        orderData.shippingAddress?.email?.trim().toLowerCase(),
+      firebaseUid: matchedOrderUser?.firebaseUid || matchedOrderUser?.socialProviderId,
       items: validatedItems,
       orderId,
       date: now,
@@ -597,6 +624,9 @@ router.get('/my-orders', requireAuth, async (req: AuthRequest, res: Response) =>
   const user = db.users.find(
     (u) => Number(u.id) === userId || String(u.id) === String(req.user?.id)
   );
+  if (user) {
+    await hydrateUserFromFirestoreIfNeeded(user);
+  }
 
   const userOrders = db.orders.filter(
     (o: any) => Number(o.userId) === userId || String(o.userId) === String(req.user?.id)

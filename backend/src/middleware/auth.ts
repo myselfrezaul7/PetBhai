@@ -178,6 +178,8 @@ export const requireAuth = (req: AuthRequest, res: Response, next: NextFunction)
         favorites: [],
         petProfiles: [],
         medicineReminders: [],
+        vaccinations: [],
+        _needsFirestoreHydration: true,
       };
       db.users.push(rehydratedUser);
       user = rehydratedUser;

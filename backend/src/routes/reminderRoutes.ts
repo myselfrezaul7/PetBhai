@@ -1,68 +1,23 @@
 import { Router } from 'express';
-import { db } from '../db';
-import type { User, PetProfileRecord, MedicineReminderRecord } from '../types';
-import { AuthRequest, requireAuth, verifyRefreshToken } from '../middleware/auth';
-import { authLimiter } from '../middleware/rateLimiter';
+import type { MedicineReminderRecord } from '../types';
+import { AuthRequest, requireAuth } from '../middleware/auth';
 import { auditLog } from '../middleware/logger';
+import { syncUserProfileToFirestore } from '../services/firestoreSync';
 import {
-  loginAttemptTracker,
-  SALT_ROUNDS,
-  EMAIL_VERIFICATION_TOKEN_TTL_MS,
-  LOCKOUT_WINDOW_MS,
-  LOCKOUT_THRESHOLD,
-  LOCKOUT_DURATION_MS,
-  DEFAULT_ADMIN_EMAIL,
-  ADMIN_EMAIL_ALLOWLIST,
-  isValidEmail,
   sanitizeString,
-  normalizeEmail,
-  isRecordObject,
-  ensureUserCollections,
-  userWithAuthMetadata,
-  getRoleByEmail,
-  syncRoleByEmail,
-  isStrongPassword,
-  hashPassword,
-  comparePassword,
-  sanitizeUser,
-  canAccessUser,
   persistChanges,
-  sendAuthError,
-  getClientIp,
-  getLoginAttemptKey,
-  nowMs,
-  checkIpEmailLock,
-  recordFailedLogin,
-  clearFailedLogin,
-  hashToken,
-  generateVerificationToken,
-  getTokenVersion,
-  setTokenVersion,
-  setRefreshTokenState,
-  clearRefreshTokenState,
-  issueAuthSession,
-  assignNewEmailVerification,
-  isEmailVerified,
-  getNextUserId,
   generateRecordId,
-  ensurePetCollections,
-  parseUserFromParam,
+  resolveUserFromParam,
   calculateNextDueDate,
-  petCreateSchema,
-  petUpdateSchema,
-  petWeightSchema,
   reminderCreateSchema,
   reminderUpdateSchema,
-  profileUpdateSchema,
-  shippingAddressSchema,
 } from './authHelpers';
 
 const router = Router();
+
 router.post('/:id/reminders', requireAuth, async (req: AuthRequest, res) => {
-  const user = parseUserFromParam(req, res);
-  if (!user) {
-    return;
-  }
+  const user = await resolveUserFromParam(req, res);
+  if (!user) return;
 
   const parsed = reminderCreateSchema.safeParse(req.body || {});
   if (!parsed.success) {
@@ -96,22 +51,25 @@ router.post('/:id/reminders', requireAuth, async (req: AuthRequest, res) => {
   };
 
   user.medicineReminders?.push(reminder);
+  user.updatedAt = new Date().toISOString();
   await persistChanges(res);
+  await syncUserProfileToFirestore(user);
   auditLog('MEDICINE_REMINDER_CREATED', user.id, {
     reminderId: reminder.id,
     petId: reminder.petId,
   });
 
-  return res
-    .status(201)
-    .json({ reminder, pets: user.petProfiles, medicineReminders: user.medicineReminders });
+  return res.status(201).json({
+    reminder,
+    pets: user.petProfiles || [],
+    medicineReminders: user.medicineReminders || [],
+    vaccinations: user.vaccinations || [],
+  });
 });
 
 router.patch('/:id/reminders/:reminderId', requireAuth, async (req: AuthRequest, res) => {
-  const user = parseUserFromParam(req, res);
-  if (!user) {
-    return;
-  }
+  const user = await resolveUserFromParam(req, res);
+  if (!user) return;
 
   const parsed = reminderUpdateSchema.safeParse(req.body || {});
   if (!parsed.success) {
@@ -164,21 +122,22 @@ router.patch('/:id/reminders/:reminderId', requireAuth, async (req: AuthRequest,
   };
 
   user.medicineReminders![reminderIndex] = updated;
+  user.updatedAt = new Date().toISOString();
   await persistChanges(res);
+  await syncUserProfileToFirestore(user);
   auditLog('MEDICINE_REMINDER_UPDATED', user.id, { reminderId: updated.id });
 
   return res.json({
     reminder: updated,
-    pets: user.petProfiles,
-    medicineReminders: user.medicineReminders,
+    pets: user.petProfiles || [],
+    medicineReminders: user.medicineReminders || [],
+    vaccinations: user.vaccinations || [],
   });
 });
 
 router.post('/:id/reminders/:reminderId/mark-given', requireAuth, async (req: AuthRequest, res) => {
-  const user = parseUserFromParam(req, res);
-  if (!user) {
-    return;
-  }
+  const user = await resolveUserFromParam(req, res);
+  if (!user) return;
 
   const reminderId = sanitizeString(req.params.reminderId).slice(0, 80);
   const reminderIndex = (user.medicineReminders || []).findIndex(
@@ -197,21 +156,22 @@ router.post('/:id/reminders/:reminderId/mark-given', requireAuth, async (req: Au
   };
 
   user.medicineReminders![reminderIndex] = updated;
+  user.updatedAt = now;
   await persistChanges(res);
+  await syncUserProfileToFirestore(user);
   auditLog('MEDICINE_REMINDER_MARKED_GIVEN', user.id, { reminderId: updated.id });
 
   return res.json({
     reminder: updated,
-    pets: user.petProfiles,
-    medicineReminders: user.medicineReminders,
+    pets: user.petProfiles || [],
+    medicineReminders: user.medicineReminders || [],
+    vaccinations: user.vaccinations || [],
   });
 });
 
 router.delete('/:id/reminders/:reminderId', requireAuth, async (req: AuthRequest, res) => {
-  const user = parseUserFromParam(req, res);
-  if (!user) {
-    return;
-  }
+  const user = await resolveUserFromParam(req, res);
+  if (!user) return;
 
   const reminderId = sanitizeString(req.params.reminderId).slice(0, 80);
   const beforeCount = (user.medicineReminders || []).length;
@@ -223,11 +183,16 @@ router.delete('/:id/reminders/:reminderId', requireAuth, async (req: AuthRequest
     return res.status(404).json({ message: 'Reminder not found' });
   }
 
+  user.updatedAt = new Date().toISOString();
   await persistChanges(res);
+  await syncUserProfileToFirestore(user);
   auditLog('MEDICINE_REMINDER_DELETED', user.id, { reminderId });
 
-  return res.json({ pets: user.petProfiles, medicineReminders: user.medicineReminders });
+  return res.json({
+    pets: user.petProfiles || [],
+    medicineReminders: user.medicineReminders || [],
+    vaccinations: user.vaccinations || [],
+  });
 });
 
-// Change Password
 export default router;

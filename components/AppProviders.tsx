@@ -51,8 +51,8 @@ const AppProviders = composeProviders(
   AnimalProvider,
   BrandProvider,
   AuthProvider,
-  VaccinationProvider,
   PetManagementProvider,
+  VaccinationProvider,
   CartProvider,
   CookieConsentProvider,
   DynamicIslandProvider

@@ -1,25 +1,16 @@
 import { Router, Response } from 'express';
 import { db } from '../db';
-import type { User, PetProfileRecord, MedicineReminderRecord, UserNotification } from '../types';
-import { AuthRequest, requireAuth, verifyRefreshToken } from '../middleware/auth';
+import type { User, UserNotification } from '../types';
+import { AuthRequest, requireAuth } from '../middleware/auth';
 import { authLimiter } from '../middleware/rateLimiter';
 import { auditLog } from '../middleware/logger';
-import { syncNotificationToFirestore } from '../services/firestoreSync';
+import { syncNotificationToFirestore, syncUserProfileToFirestore } from '../services/firestoreSync';
 import {
-  loginAttemptTracker,
-  SALT_ROUNDS,
-  EMAIL_VERIFICATION_TOKEN_TTL_MS,
-  LOCKOUT_WINDOW_MS,
-  LOCKOUT_THRESHOLD,
-  LOCKOUT_DURATION_MS,
-  DEFAULT_ADMIN_EMAIL,
-  ADMIN_EMAIL_ALLOWLIST,
   isValidEmail,
   sanitizeString,
   normalizeEmail,
-  isRecordObject,
   ensureUserCollections,
-  userWithAuthMetadata,
+  ensurePetCollections,
   getRoleByEmail,
   syncRoleByEmail,
   isStrongPassword,
@@ -28,57 +19,31 @@ import {
   sanitizeUser,
   canAccessUser,
   persistChanges,
-  sendAuthError,
-  getClientIp,
-  getLoginAttemptKey,
-  nowMs,
-  checkIpEmailLock,
-  recordFailedLogin,
-  clearFailedLogin,
-  hashToken,
-  generateVerificationToken,
-  getTokenVersion,
-  setTokenVersion,
-  setRefreshTokenState,
-  clearRefreshTokenState,
-  issueAuthSession,
-  assignNewEmailVerification,
-  isEmailVerified,
-  getNextUserId,
-  generateRecordId,
-  ensurePetCollections,
-  parseUserFromParam,
-  calculateNextDueDate,
-  petCreateSchema,
-  petUpdateSchema,
-  petWeightSchema,
-  reminderCreateSchema,
-  reminderUpdateSchema,
+  findUserByIdOrEmail,
+  hydrateUserFromFirestoreIfNeeded,
+  resolveUserFromParam,
   profileUpdateSchema,
-  shippingAddressSchema,
 } from './authHelpers';
 
 const router = Router();
+
+const syncUserToFirestoreSafe = (user: User): void => {
+  syncUserProfileToFirestore(user).catch((err) => {
+    console.warn('Firestore user profile sync warning:', err);
+  });
+};
+
 router.get('/me', requireAuth, async (req: AuthRequest, res) => {
   try {
     if (!req.user) {
       return res.status(401).json({ message: 'Unauthorized' });
     }
 
-    const requesterId = String(req.user.id);
-    let user = db.users.find(
-      (record) => String(record.id) === requesterId || Number(record.id) === Number(requesterId)
-    );
-
-    if (!user && req.user.email) {
-      const normalizedReqEmail = normalizeEmail(req.user.email);
-      user = db.users.find((record) => normalizeEmail(record.email) === normalizedReqEmail);
-    }
+    let user = findUserByIdOrEmail(req.user.id, req.user.email);
 
     if (!user && req.user.email && isValidEmail(req.user.email)) {
       const normalizedEmailStr = normalizeEmail(req.user.email);
-      const isVerified = true;
-      const role = req.user.role || getRoleByEmail(normalizedEmailStr, isVerified);
+      const role = req.user.role || getRoleByEmail(normalizedEmailStr, true);
       const newUser: User = {
         id: req.user.id,
         name: req.user.name || 'User',
@@ -92,9 +57,10 @@ router.get('/me', requireAuth, async (req: AuthRequest, res) => {
         favorites: [],
         petProfiles: [],
         medicineReminders: [],
+        vaccinations: [],
+        _needsFirestoreHydration: true,
       };
       db.users.push(newUser);
-      await persistChanges(res);
       user = newUser;
     }
 
@@ -102,12 +68,15 @@ router.get('/me', requireAuth, async (req: AuthRequest, res) => {
       return res.status(404).json({ message: 'User not found' });
     }
 
+    const hydrated = await hydrateUserFromFirestoreIfNeeded(user);
     const roleSynced = syncRoleByEmail(user);
-    if (roleSynced) {
+    ensureUserCollections(user);
+    ensurePetCollections(user);
+
+    if (hydrated || roleSynced) {
       await persistChanges(res);
     }
 
-    ensureUserCollections(user);
     return res.json(sanitizeUser(user));
   } catch (error) {
     console.error('Fetch profile error:', error);
@@ -157,7 +126,43 @@ export const generateDefaultNotificationsForUser = (user: User): UserNotificatio
     }
   }
 
-  // 2. Recent orders
+  // 2. Vaccinations due or overdue
+  if (Array.isArray(user.vaccinations)) {
+    for (const vaccination of user.vaccinations) {
+      if (!vaccination.isCompleted && vaccination.nextDueDate) {
+        const dueDate = new Date(vaccination.nextDueDate);
+        const diffDays = (dueDate.getTime() - now.getTime()) / (1000 * 60 * 60 * 24);
+        const pet = (user.petProfiles || []).find((p) => p.id === vaccination.petId);
+        const petName = pet?.name || 'your pet';
+
+        if (diffDays < 0) {
+          generated.push({
+            id: `vaccine-overdue-${vaccination.id}`,
+            userId: user.id,
+            title: `Vaccination Overdue: ${vaccination.vaccineName}`,
+            message: `${vaccination.vaccineName} for ${petName} was due on ${dueDate.toLocaleDateString()}.`,
+            type: 'reminder',
+            isRead: false,
+            createdAt: vaccination.nextDueDate,
+            metadata: { vaccinationId: vaccination.id, petId: vaccination.petId },
+          });
+        } else if (diffDays <= 14) {
+          generated.push({
+            id: `vaccine-upcoming-${vaccination.id}`,
+            userId: user.id,
+            title: `Vaccination Due Soon: ${vaccination.vaccineName}`,
+            message: `${vaccination.vaccineName} for ${petName} is due on ${dueDate.toLocaleDateString()}.`,
+            type: 'reminder',
+            isRead: false,
+            createdAt: new Date().toISOString(),
+            metadata: { vaccinationId: vaccination.id, petId: vaccination.petId },
+          });
+        }
+      }
+    }
+  }
+
+  // 3. Recent orders
   const orderMap = new Map<string, any>();
   for (const o of user.orderHistory || []) {
     if (o && o.orderId) orderMap.set(o.orderId, o);
@@ -224,22 +229,21 @@ router.get('/me/notifications', requireAuth, async (req: AuthRequest, res) => {
       return res.status(401).json({ message: 'Unauthorized' });
     }
 
-    const requesterId = String(req.user.id);
-    const user = db.users.find(
-      (record) => String(record.id) === requesterId || Number(record.id) === Number(requesterId)
-    );
-
+    const user = findUserByIdOrEmail(req.user.id, req.user.email);
     if (!user) {
       return res.status(404).json({ message: 'User not found' });
     }
 
+    await hydrateUserFromFirestoreIfNeeded(user);
     ensureUserCollections(user);
+    ensurePetCollections(user);
     if (!Array.isArray(user.notifications)) {
       user.notifications = [];
     }
 
     const generatedNotifs = generateDefaultNotificationsForUser(user);
     const existingMap = new Map<string, UserNotification>(user.notifications.map((n) => [n.id, n]));
+    const firestoreNotifTarget = user.firebaseUid || user.socialProviderId || user.id;
 
     let hasNew = false;
     for (const gen of generatedNotifs) {
@@ -247,14 +251,16 @@ router.get('/me/notifications', requireAuth, async (req: AuthRequest, res) => {
         user.notifications.unshift(gen);
         existingMap.set(gen.id, gen);
         hasNew = true;
-        syncNotificationToFirestore(user.id, gen).catch((err) => {
+        syncNotificationToFirestore(firestoreNotifTarget, gen).catch((err) => {
           console.warn('Failed to sync notification to Firestore:', err);
         });
       }
     }
 
     if (hasNew) {
+      user.updatedAt = new Date().toISOString();
       await persistChanges(res);
+      syncUserToFirestoreSafe(user);
     }
 
     const sorted = [...user.notifications].sort(
@@ -279,15 +285,12 @@ router.patch('/me/notifications/:id/read', requireAuth, async (req: AuthRequest,
       return res.status(401).json({ message: 'Unauthorized' });
     }
 
-    const requesterId = String(req.user.id);
-    const user = db.users.find(
-      (record) => String(record.id) === requesterId || Number(record.id) === Number(requesterId)
-    );
-
+    const user = findUserByIdOrEmail(req.user.id, req.user.email);
     if (!user) {
       return res.status(404).json({ message: 'User not found' });
     }
 
+    await hydrateUserFromFirestoreIfNeeded(user);
     if (!Array.isArray(user.notifications)) {
       user.notifications = [];
     }
@@ -300,9 +303,12 @@ router.patch('/me/notifications/:id/read', requireAuth, async (req: AuthRequest,
     }
 
     notification.isRead = true;
+    user.updatedAt = new Date().toISOString();
     await persistChanges(res);
+    syncUserToFirestoreSafe(user);
 
-    syncNotificationToFirestore(user.id, notification).catch((err) => {
+    const firestoreNotifTarget = user.firebaseUid || user.socialProviderId || user.id;
+    syncNotificationToFirestore(firestoreNotifTarget, notification).catch((err) => {
       console.warn('Failed to sync notification read state to Firestore:', err);
     });
 
@@ -320,24 +326,27 @@ const markAllNotificationsReadHandler = async (req: AuthRequest, res: Response) 
       return res.status(401).json({ message: 'Unauthorized' });
     }
 
-    const requesterId = String(req.user.id);
-    const user = db.users.find(
-      (record) => String(record.id) === requesterId || Number(record.id) === Number(requesterId)
-    );
-
+    const user = findUserByIdOrEmail(req.user.id, req.user.email);
     if (!user) {
       return res.status(404).json({ message: 'User not found' });
     }
 
+    await hydrateUserFromFirestoreIfNeeded(user);
     if (!Array.isArray(user.notifications)) {
       user.notifications = [];
     }
 
+    const firestoreNotifTarget = user.firebaseUid || user.socialProviderId || user.id;
     for (const n of user.notifications) {
-      n.isRead = true;
+      if (!n.isRead) {
+        n.isRead = true;
+        syncNotificationToFirestore(firestoreNotifTarget, n).catch(() => {});
+      }
     }
 
+    user.updatedAt = new Date().toISOString();
     await persistChanges(res);
+    syncUserToFirestoreSafe(user);
 
     return res.json({
       message: 'All notifications marked as read',
@@ -353,88 +362,60 @@ const markAllNotificationsReadHandler = async (req: AuthRequest, res: Response) 
 router.post('/me/notifications/read-all', requireAuth, markAllNotificationsReadHandler);
 router.patch('/me/notifications/read-all', requireAuth, markAllNotificationsReadHandler);
 
-// Get Profile by ID
-router.get('/:id', requireAuth, async (req: AuthRequest, res) => {
-  try {
-    const userId = req.params.id;
-    if (!userId) {
-      return res.status(400).json({ message: 'Invalid user ID' });
-    }
-
-    if (!canAccessUser(req, userId)) {
-      return res.status(403).json({ message: 'Forbidden' });
-    }
-
-    const user = db.users.find(
-      (u) => String(u.id) === String(userId) || Number(u.id) === Number(userId)
-    );
-
-    if (!user) {
-      return res.status(404).json({ message: 'User not found' });
-    }
-
-    ensureUserCollections(user);
-    return res.json(sanitizeUser(user));
-  } catch (error) {
-    console.error('Fetch user by ID error:', error);
-    return res.status(500).json({ message: 'Failed to fetch user' });
-  }
-});
-
-// Update Profile
-router.put('/:id', requireAuth, async (req: AuthRequest, res) => {
-  const userId = Number(req.params.id);
-
-  if (!userId) {
-    return res.status(400).json({ message: 'Invalid user ID' });
+// Shared Profile Update Handler (used by both PUT /me and PUT /:id)
+const handleProfileUpdate = async (req: AuthRequest, res: Response) => {
+  const user = await resolveUserFromParam(req, res);
+  if (!user) {
+    return;
   }
 
-  if (!canAccessUser(req, userId)) {
-    return res.status(403).json({ message: 'Forbidden' });
-  }
-
-  const userIndex = db.users.findIndex((u) => String(u.id) === String(userId));
-
-  if (userIndex === -1) {
-    return res.status(404).json({ message: 'User not found' });
-  }
-
-  const parsed = profileUpdateSchema.safeParse(req.body);
+  const parsed = profileUpdateSchema.safeParse(req.body || {});
   if (!parsed.success) {
     return res.status(400).json({
       message: 'Invalid profile payload',
       errors: parsed.error.flatten(),
+      details: parsed.error.errors.map((e) => ({
+        field: e.path.join('.'),
+        message: e.message,
+      })),
     });
   }
 
   const { name, profilePictureUrl, phone, bio, defaultShippingAddress } = parsed.data;
 
-  const updatedUser = { ...db.users[userIndex] };
   if (typeof name === 'string') {
-    updatedUser.name = sanitizeString(name);
+    user.name = sanitizeString(name).slice(0, 100);
   }
   if (typeof profilePictureUrl === 'string') {
-    const isHttpUrl =
-      profilePictureUrl.startsWith('http://') || profilePictureUrl.startsWith('https://');
-    const isDataImageUrl = profilePictureUrl.startsWith('data:image/');
-    if (isHttpUrl || isDataImageUrl) {
-      updatedUser.profilePictureUrl = profilePictureUrl.slice(0, 5000);
+    const trimmed = profilePictureUrl.trim();
+    if (trimmed === '') {
+      user.profilePictureUrl = undefined;
+    } else {
+      const isHttpUrl = trimmed.startsWith('http://') || trimmed.startsWith('https://');
+      const isDataImageUrl = trimmed.startsWith('data:image/');
+      if (isHttpUrl || isDataImageUrl) {
+        user.profilePictureUrl = trimmed.slice(0, 250000);
+      } else {
+        return res.status(400).json({
+          message: 'Profile picture must be a valid image URL or uploaded image',
+        });
+      }
     }
   }
   if (typeof phone === 'string') {
-    updatedUser.phone = sanitizeString(phone).slice(0, 30);
+    user.phone = sanitizeString(phone).slice(0, 30);
   }
   if (typeof bio === 'string') {
-    updatedUser.bio = sanitizeString(bio);
+    user.bio = sanitizeString(bio).slice(0, 500);
   }
   if (defaultShippingAddress) {
-    const existing = updatedUser.defaultShippingAddress || {
+    const existing = user.defaultShippingAddress || {
       fullName: '',
       address: '',
       city: '',
       phone: '',
     };
-    updatedUser.defaultShippingAddress = {
+    user.defaultShippingAddress = {
       fullName:
         typeof defaultShippingAddress.fullName === 'string'
           ? sanitizeString(defaultShippingAddress.fullName).slice(0, 120)
@@ -454,25 +435,52 @@ router.put('/:id', requireAuth, async (req: AuthRequest, res) => {
     };
   }
 
-  db.users[userIndex] = updatedUser;
+  user.updatedAt = new Date().toISOString();
   await persistChanges(res);
+  await syncUserProfileToFirestore(user);
 
-  auditLog('PROFILE_UPDATE', userId, { fields: Object.keys(req.body) });
-  res.json(sanitizeUser(updatedUser));
+  auditLog('PROFILE_UPDATE', user.id, { fields: Object.keys(req.body || {}) });
+  return res.json(sanitizeUser(user));
+};
+
+// Self-scoped profile update alias (must be declared BEFORE /:id)
+router.put('/me', requireAuth, handleProfileUpdate);
+
+// Get Profile by ID
+router.get('/:id', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const user = await resolveUserFromParam(req, res);
+    if (!user) {
+      return;
+    }
+
+    return res.json(sanitizeUser(user));
+  } catch (error) {
+    console.error('Fetch user by ID error:', error);
+    return res.status(500).json({ message: 'Failed to fetch user' });
+  }
 });
+
+// Update Profile by ID
+router.put('/:id', requireAuth, handleProfileUpdate);
 
 router.delete('/:id', requireAuth, authLimiter, async (req: AuthRequest, res) => {
   try {
-    const userId = Number(req.params.id);
-    if (!userId) {
+    const rawId = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+    const targetId = rawId === 'me' ? String(req.user?.id ?? '') : rawId;
+    if (!targetId) {
       return res.status(400).json({ message: 'Invalid user ID' });
     }
 
-    if (!canAccessUser(req, userId)) {
+    if (!canAccessUser(req, targetId)) {
       return res.status(403).json({ message: 'Forbidden' });
     }
 
-    const userIndex = db.users.findIndex((u) => Number(u.id) === userId);
+    const userIndex = db.users.findIndex(
+      (u) =>
+        String(u.id) === targetId ||
+        (Number.isFinite(Number(targetId)) && Number(u.id) === Number(targetId))
+    );
     if (userIndex === -1) {
       return res.status(404).json({ message: 'User not found' });
     }
@@ -489,8 +497,6 @@ router.delete('/:id', requireAuth, authLimiter, async (req: AuthRequest, res) =>
     const hasPassword = typeof candidate.password === 'string' && candidate.password.length > 0;
     const isSocialAccount = Boolean(candidate.socialProvider);
 
-    // If user has no password or has socialProvider, allow deletion directly.
-    // If user has password, require and verify passwordConfirmation, returning a clear error if missing or invalid.
     if (hasPassword && !isSocialAccount) {
       if (!passwordConfirmation) {
         return res.status(400).json({
@@ -504,7 +510,7 @@ router.delete('/:id', requireAuth, authLimiter, async (req: AuthRequest, res) =>
         : candidate.password === passwordConfirmation;
 
       if (!isValidPassword) {
-        auditLog('FAILED_ACCOUNT_DELETE', userId, { reason: 'invalid_password' });
+        auditLog('FAILED_ACCOUNT_DELETE', candidate.id, { reason: 'invalid_password' });
         return res.status(401).json({
           code: 'AUTH_INVALID_CREDENTIALS',
           message: 'Password confirmation is incorrect',
@@ -515,7 +521,7 @@ router.delete('/:id', requireAuth, authLimiter, async (req: AuthRequest, res) =>
     db.users.splice(userIndex, 1);
     await persistChanges(res);
 
-    auditLog('ACCOUNT_DELETED', userId, {
+    auditLog('ACCOUNT_DELETED', candidate.id, {
       byAdmin: !!req.user?.isAdmin,
     });
 
@@ -528,157 +534,102 @@ router.delete('/:id', requireAuth, authLimiter, async (req: AuthRequest, res) =>
 
 // Add to Wishlist
 router.post('/:id/wishlist', requireAuth, async (req: AuthRequest, res) => {
-  const userId = Number(req.params.id);
-  const { productId } = req.body;
-
-  if (isNaN(userId) || typeof productId !== 'number') {
-    return res.status(400).json({ message: 'Invalid user ID or product ID' });
+  const { productId } = req.body || {};
+  if (typeof productId !== 'number' || !Number.isFinite(productId)) {
+    return res.status(400).json({ message: 'Invalid product ID' });
   }
 
-  if (!canAccessUser(req, userId)) {
-    return res.status(403).json({ message: 'Forbidden' });
-  }
+  const user = await resolveUserFromParam(req, res);
+  if (!user) return;
 
-  const user = db.users.find((u) => String(u.id) === String(userId));
-
-  if (user) {
-    // Initialize wishlist if not exists
-    if (!user.wishlist) user.wishlist = [];
-    if (!user.wishlist.includes(productId)) {
-      user.wishlist.push(productId);
-      await persistChanges(res);
-    }
-    res.json(sanitizeUser(user));
-  } else {
-    res.status(404).json({ message: 'User not found' });
+  if (!user.wishlist) user.wishlist = [];
+  if (!user.wishlist.includes(productId)) {
+    user.wishlist.push(productId);
+    user.updatedAt = new Date().toISOString();
+    await persistChanges(res);
+    syncUserToFirestoreSafe(user);
   }
+  return res.json(sanitizeUser(user));
 });
 
 // Remove from Wishlist
 router.delete('/:id/wishlist/:productId', requireAuth, async (req: AuthRequest, res) => {
-  const userId = Number(req.params.id);
-  const productId = parseInt(req.params.productId);
-
-  if (isNaN(userId) || isNaN(productId)) {
-    return res.status(400).json({ message: 'Invalid user ID or product ID' });
+  const productId = parseInt(req.params.productId, 10);
+  if (Number.isNaN(productId)) {
+    return res.status(400).json({ message: 'Invalid product ID' });
   }
 
-  if (!canAccessUser(req, userId)) {
-    return res.status(403).json({ message: 'Forbidden' });
-  }
+  const user = await resolveUserFromParam(req, res);
+  if (!user) return;
 
-  const user = db.users.find((u) => String(u.id) === String(userId));
-
-  if (user) {
-    // Initialize wishlist if not exists
-    if (!user.wishlist) user.wishlist = [];
-    user.wishlist = user.wishlist.filter((id) => id !== productId);
-    await persistChanges(res);
-    res.json(sanitizeUser(user));
-  } else {
-    res.status(404).json({ message: 'User not found' });
-  }
+  if (!user.wishlist) user.wishlist = [];
+  user.wishlist = user.wishlist.filter((id) => id !== productId);
+  user.updatedAt = new Date().toISOString();
+  await persistChanges(res);
+  syncUserToFirestoreSafe(user);
+  return res.json(sanitizeUser(user));
 });
 
 // Add to Favorites (Animals)
 router.post('/:id/favorites', requireAuth, async (req: AuthRequest, res) => {
-  const userId = Number(req.params.id);
-  const { animalId } = req.body;
-
-  if (isNaN(userId) || typeof animalId !== 'number') {
-    return res.status(400).json({ message: 'Invalid user ID or animal ID' });
+  const { animalId } = req.body || {};
+  if (typeof animalId !== 'number' || !Number.isFinite(animalId)) {
+    return res.status(400).json({ message: 'Invalid animal ID' });
   }
 
-  if (!canAccessUser(req, userId)) {
-    return res.status(403).json({ message: 'Forbidden' });
-  }
+  const user = await resolveUserFromParam(req, res);
+  if (!user) return;
 
-  const user = db.users.find((u) => String(u.id) === String(userId));
-
-  if (user) {
-    // Initialize favorites if not exists
-    if (!user.favorites) user.favorites = [];
-    if (!user.favorites.includes(animalId)) {
-      user.favorites.push(animalId);
-      await persistChanges(res);
-    }
-    res.json(sanitizeUser(user));
-  } else {
-    res.status(404).json({ message: 'User not found' });
+  if (!user.favorites) user.favorites = [];
+  if (!user.favorites.includes(animalId)) {
+    user.favorites.push(animalId);
+    user.updatedAt = new Date().toISOString();
+    await persistChanges(res);
+    syncUserToFirestoreSafe(user);
   }
+  return res.json(sanitizeUser(user));
 });
 
 // Remove from Favorites
 router.delete('/:id/favorites/:animalId', requireAuth, async (req: AuthRequest, res) => {
-  const userId = Number(req.params.id);
-  const animalId = parseInt(req.params.animalId);
-
-  if (isNaN(userId) || isNaN(animalId)) {
-    return res.status(400).json({ message: 'Invalid user ID or animal ID' });
+  const animalId = parseInt(req.params.animalId, 10);
+  if (Number.isNaN(animalId)) {
+    return res.status(400).json({ message: 'Invalid animal ID' });
   }
 
-  if (!canAccessUser(req, userId)) {
-    return res.status(403).json({ message: 'Forbidden' });
-  }
+  const user = await resolveUserFromParam(req, res);
+  if (!user) return;
 
-  const user = db.users.find((u) => String(u.id) === String(userId));
-
-  if (user) {
-    // Initialize favorites if not exists
-    if (!user.favorites) user.favorites = [];
-    user.favorites = user.favorites.filter((id) => id !== animalId);
-    await persistChanges(res);
-    res.json(sanitizeUser(user));
-  } else {
-    res.status(404).json({ message: 'User not found' });
-  }
+  if (!user.favorites) user.favorites = [];
+  user.favorites = user.favorites.filter((id) => id !== animalId);
+  user.updatedAt = new Date().toISOString();
+  await persistChanges(res);
+  syncUserToFirestoreSafe(user);
+  return res.json(sanitizeUser(user));
 });
 
 // Subscribe to Plus
 router.post('/:id/subscribe', requireAuth, async (req: AuthRequest, res) => {
-  const userId = Number(req.params.id);
+  const user = await resolveUserFromParam(req, res);
+  if (!user) return;
 
-  if (!userId) {
-    return res.status(400).json({ message: 'Invalid user ID' });
-  }
-
-  if (!canAccessUser(req, userId)) {
-    return res.status(403).json({ message: 'Forbidden' });
-  }
-
-  const user = db.users.find((u) => String(u.id) === String(userId));
-
-  if (user) {
-    user.isPlusMember = true;
-    await persistChanges(res);
-    auditLog('PLUS_SUBSCRIPTION', userId, { status: 'subscribed' });
-    res.json(sanitizeUser(user));
-  } else {
-    res.status(404).json({ message: 'User not found' });
-  }
+  user.isPlusMember = true;
+  user.updatedAt = new Date().toISOString();
+  await persistChanges(res);
+  syncUserToFirestoreSafe(user);
+  auditLog('PLUS_SUBSCRIPTION', user.id, { status: 'subscribed' });
+  return res.json(sanitizeUser(user));
 });
 
 // Add to Order History
 router.post('/:id/orders', requireAuth, async (req: AuthRequest, res) => {
-  const userId = Number(req.params.id);
   const order = req.body;
-
-  if (!userId) {
-    return res.status(400).json({ message: 'Invalid user ID' });
-  }
-
-  if (!canAccessUser(req, userId)) {
-    return res.status(403).json({ message: 'Forbidden' });
-  }
-
   if (!order || typeof order !== 'object' || !order.orderId) {
     return res.status(400).json({ message: 'Invalid order payload' });
   }
 
-  const user = db.users.find((u) => String(u.id) === String(userId));
-  if (!user) {
-    return res.status(404).json({ message: 'User not found' });
-  }
+  const user = await resolveUserFromParam(req, res);
+  if (!user) return;
 
   if (!user.orderHistory) {
     user.orderHistory = [];
@@ -692,57 +643,50 @@ router.post('/:id/orders', requireAuth, async (req: AuthRequest, res) => {
     if (user.orderHistory.length > 100) {
       user.orderHistory = user.orderHistory.slice(0, 100);
     }
+    user.updatedAt = new Date().toISOString();
     await persistChanges(res);
+    syncUserToFirestoreSafe(user);
   }
 
-  res.status(201).json(sanitizeUser(user));
+  return res.status(201).json(sanitizeUser(user));
 });
 
 router.post('/:id/change-password', requireAuth, authLimiter, async (req: AuthRequest, res) => {
   try {
-    const userId = Number(req.params.id);
-    const { currentPassword, newPassword } = req.body;
-
-    if (!userId) {
-      return res.status(400).json({ message: 'Invalid user ID' });
-    }
-
-    if (!canAccessUser(req, userId)) {
-      return res.status(403).json({ message: 'Forbidden' });
-    }
-
+    const { currentPassword, newPassword } = req.body || {};
     if (!currentPassword || !newPassword) {
       return res.status(400).json({ message: 'Current password and new password are required' });
     }
 
-    const user = db.users.find((u) => String(u.id) === String(userId));
+    const user = await resolveUserFromParam(req, res);
+    if (!user) return;
 
-    if (!user) {
-      return res.status(404).json({ message: 'User not found' });
+    if (user.socialProvider && !user.password) {
+      return res.status(400).json({
+        message: 'Google sign-in accounts manage passwords through Google.',
+      });
     }
 
-    // Verify current password
     const isValidPassword = user.password?.startsWith('$2')
       ? await comparePassword(currentPassword, user.password)
       : user.password === currentPassword;
 
     if (!isValidPassword) {
-      auditLog('FAILED_PASSWORD_CHANGE', userId, { reason: 'invalid_current_password' });
+      auditLog('FAILED_PASSWORD_CHANGE', user.id, { reason: 'invalid_current_password' });
       return res.status(401).json({ message: 'Current password is incorrect' });
     }
 
-    // Validate new password strength
     const passwordCheck = isStrongPassword(newPassword);
     if (!passwordCheck.valid) {
       return res.status(400).json({ message: passwordCheck.message });
     }
 
-    // Hash and save new password
     user.password = await hashPassword(newPassword);
+    user.updatedAt = new Date().toISOString();
     await persistChanges(res);
 
-    auditLog('PASSWORD_CHANGED', userId, {});
-    res.json({ message: 'Password changed successfully' });
+    auditLog('PASSWORD_CHANGED', user.id, {});
+    return res.json({ message: 'Password changed successfully' });
   } catch (error) {
     console.error('Password change error:', error);
     return res.status(500).json({ message: 'An error occurred while changing password' });

@@ -92,6 +92,8 @@ export interface User {
   name: string;
   email: string;
   createdAt?: string;
+  updatedAt?: string;
+  firebaseUid?: string;
   profilePictureUrl?: string;
   phone?: string;
   bio?: string;

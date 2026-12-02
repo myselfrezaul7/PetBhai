@@ -1,8 +1,19 @@
-import { safeStorage, safeSessionStorage } from '../lib/storage';
-import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
+import { safeStorage } from '../lib/storage';
+import React, {
+  createContext,
+  useContext,
+  useState,
+  useEffect,
+  useCallback,
+  useMemo,
+  useRef,
+} from 'react';
+import type { VaccinationRecord } from '../types';
 import { useAuth } from './AuthContext';
 import { useToast } from './ToastContext';
 import { apiRequest, getErrorMessage } from '../services/apiClient';
+import { realtimeService } from '../services/realtimeService';
+import { userRealtimeSync, type LiveUserDocument } from '../services/userRealtimeSync';
 
 // Types
 export interface MedicineReminder {
@@ -94,6 +105,11 @@ export interface ImpactStats {
 }
 
 interface PetManagementContextType {
+  // Loading / sync flags
+  isLoadingPets: boolean;
+  isSyncingPets: boolean;
+  refreshPetData: () => Promise<void>;
+
   // Pet Profiles
   pets: PetProfile[];
   addPet: (
@@ -112,6 +128,16 @@ interface PetManagementContextType {
   markMedicineGiven: (id: string) => Promise<void>;
   getUpcomingReminders: (daysAhead?: number) => MedicineReminder[];
   getOverdueReminders: () => MedicineReminder[];
+
+  // Vaccinations (Synced to backend + Firestore)
+  vaccinations: VaccinationRecord[];
+  addVaccination: (vaccination: Omit<VaccinationRecord, 'id'>) => Promise<VaccinationRecord>;
+  updateVaccination: (id: string, updates: Partial<VaccinationRecord>) => Promise<void>;
+  deleteVaccination: (id: string) => Promise<void>;
+  markVaccinationComplete: (id: string, nextBoosterDays?: number) => Promise<void>;
+  getUpcomingVaccinations: (daysAhead?: number) => VaccinationRecord[];
+  getOverdueVaccinations: () => VaccinationRecord[];
+  getPetVaccinations: (petId: string) => VaccinationRecord[];
 
   // Price Alerts
   priceAlerts: PriceAlert[];
@@ -139,22 +165,29 @@ const PetManagementContext = createContext<PetManagementContextType | undefined>
 const PRICE_ALERTS_KEY = 'petbhai_price_alerts';
 const GROUP_BUYS_KEY = 'petbhai_group_buys';
 const IMPACT_KEY = 'petbhai_impact_stats';
-const TOKEN_STORAGE_KEY = 'petbhai_token';
 const PETS_CACHE_PREFIX = 'petbhai_cached_pets_';
 const REMINDERS_CACHE_PREFIX = 'petbhai_cached_reminders_';
+const VACCINATIONS_CACHE_PREFIX = 'petbhai_cached_vaccinations_';
 
 const readCachedPetSnapshot = (
   userId: string | number
-): { pets: PetProfile[]; medicineReminders: MedicineReminder[] } | null => {
+): {
+  pets: PetProfile[];
+  medicineReminders: MedicineReminder[];
+  vaccinations: VaccinationRecord[];
+} | null => {
   try {
     const rawPets = safeStorage.getItem(`${PETS_CACHE_PREFIX}${userId}`);
     const rawReminders = safeStorage.getItem(`${REMINDERS_CACHE_PREFIX}${userId}`);
-    if (!rawPets && !rawReminders) return null;
+    const rawVaccinations = safeStorage.getItem(`${VACCINATIONS_CACHE_PREFIX}${userId}`);
+    if (!rawPets && !rawReminders && !rawVaccinations) return null;
     const parsedPets = rawPets ? JSON.parse(rawPets) : [];
     const parsedReminders = rawReminders ? JSON.parse(rawReminders) : [];
+    const parsedVaccinations = rawVaccinations ? JSON.parse(rawVaccinations) : [];
     return {
       pets: Array.isArray(parsedPets) ? parsedPets : [],
       medicineReminders: Array.isArray(parsedReminders) ? parsedReminders : [],
+      vaccinations: Array.isArray(parsedVaccinations) ? parsedVaccinations : [],
     };
   } catch {
     return null;
@@ -164,17 +197,30 @@ const readCachedPetSnapshot = (
 const persistPetSnapshot = (
   userId: string | number,
   nextPets: PetProfile[],
-  nextReminders: MedicineReminder[]
+  nextReminders: MedicineReminder[],
+  nextVaccinations: VaccinationRecord[]
 ) => {
   try {
     safeStorage.setItem(`${PETS_CACHE_PREFIX}${userId}`, JSON.stringify(nextPets));
     safeStorage.setItem(`${REMINDERS_CACHE_PREFIX}${userId}`, JSON.stringify(nextReminders));
+    safeStorage.setItem(`${VACCINATIONS_CACHE_PREFIX}${userId}`, JSON.stringify(nextVaccinations));
   } catch {
     /* ignore storage quota errors */
   }
 };
 
-const generateId = () => `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+const normalizeDatePayload = (value?: string): string | undefined => {
+  if (!value || !value.trim()) return undefined;
+  const trimmed = value.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    const parsed = new Date(`${trimmed}T12:00:00.000Z`);
+    return Number.isNaN(parsed.getTime()) ? undefined : parsed.toISOString();
+  }
+  const parsed = new Date(trimmed);
+  return Number.isNaN(parsed.getTime()) ? undefined : parsed.toISOString();
+};
+
+const generateId = () => `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
 
 const DEFAULT_IMPACT_STATS: ImpactStats = {
   strayAnimalsFed: 0,
@@ -190,10 +236,19 @@ const DEFAULT_IMPACT_STATS: ImpactStats = {
   communityEvents: 24,
 };
 
+interface PetManagementServerResponse {
+  pets?: PetProfile[];
+  medicineReminders?: MedicineReminder[];
+  vaccinations?: VaccinationRecord[];
+}
+
 export const PetManagementProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { currentUser } = useAuth();
   const [pets, setPets] = useState<PetProfile[]>([]);
   const [medicineReminders, setMedicineReminders] = useState<MedicineReminder[]>([]);
+  const [vaccinations, setVaccinations] = useState<VaccinationRecord[]>([]);
+  const [isLoadingPets, setIsLoadingPets] = useState(false);
+  const [isSyncingPets, setIsSyncingPets] = useState(false);
   const toast = useToast();
   const [priceAlerts, setPriceAlerts] = useState<PriceAlert[]>([]);
   const [groupBuys, setGroupBuys] = useState<GroupBuyItem[]>([]);
@@ -206,25 +261,52 @@ export const PetManagementProvider: React.FC<{ children: React.ReactNode }> = ({
     }
   });
 
-  const getAuthHeaders = useCallback((): Record<string, string> => {
-    const token = safeStorage.getItem(TOKEN_STORAGE_KEY);
-    if (!token) {
-      throw new Error('Session expired. Please sign in again.');
-    }
+  const petsRef = useRef<PetProfile[]>(pets);
+  const remindersRef = useRef<MedicineReminder[]>(medicineReminders);
+  const vaccinationsRef = useRef<VaccinationRecord[]>(vaccinations);
+  petsRef.current = pets;
+  remindersRef.current = medicineReminders;
+  vaccinationsRef.current = vaccinations;
 
-    return {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-    };
-  }, []);
+  const jsonHeaders = useMemo(() => ({ 'Content-Type': 'application/json' }), []);
 
   const applyPetSnapshot = useCallback(
-    (userId: string | number, nextPets?: PetProfile[], nextReminders?: MedicineReminder[]) => {
-      const normalizedPets = Array.isArray(nextPets) ? nextPets : [];
-      const normalizedReminders = Array.isArray(nextReminders) ? nextReminders : [];
+    (
+      userId: string | number,
+      nextPets?: PetProfile[],
+      nextReminders?: MedicineReminder[],
+      nextVaccinations?: VaccinationRecord[],
+      options?: { mirrorToFirestore?: boolean; broadcast?: boolean }
+    ) => {
+      const normalizedPets = Array.isArray(nextPets) ? nextPets : petsRef.current;
+      const normalizedReminders = Array.isArray(nextReminders)
+        ? nextReminders
+        : remindersRef.current;
+      const normalizedVaccinations = Array.isArray(nextVaccinations)
+        ? nextVaccinations
+        : vaccinationsRef.current;
+
       setPets(normalizedPets);
       setMedicineReminders(normalizedReminders);
-      persistPetSnapshot(userId, normalizedPets, normalizedReminders);
+      setVaccinations(normalizedVaccinations);
+      persistPetSnapshot(userId, normalizedPets, normalizedReminders, normalizedVaccinations);
+
+      if (options?.broadcast) {
+        realtimeService.broadcast('PET_DATA_UPDATED', {
+          userId: String(userId),
+          pets: normalizedPets,
+          medicineReminders: normalizedReminders,
+          vaccinations: normalizedVaccinations,
+        });
+      }
+
+      if (options?.mirrorToFirestore) {
+        void userRealtimeSync.mirrorUserFields({
+          petProfiles: normalizedPets,
+          medicineReminders: normalizedReminders,
+          vaccinations: normalizedVaccinations,
+        });
+      }
     },
     []
   );
@@ -233,18 +315,45 @@ export const PetManagementProvider: React.FC<{ children: React.ReactNode }> = ({
     if (!currentUser?.id) {
       setPets([]);
       setMedicineReminders([]);
+      setVaccinations([]);
       return;
     }
 
-    const payload = await apiRequest<{
-      pets?: PetProfile[];
-      medicineReminders?: MedicineReminder[];
-    }>(`/auth/${currentUser.id}/pet-management`, {
-      headers: getAuthHeaders(),
-    });
+    const payload = await apiRequest<PetManagementServerResponse>('/auth/me/pet-management');
+    const serverPets = Array.isArray(payload?.pets) ? payload.pets : [];
+    const serverReminders = Array.isArray(payload?.medicineReminders)
+      ? payload.medicineReminders
+      : [];
+    const serverVaccinations = Array.isArray(payload?.vaccinations) ? payload.vaccinations : [];
 
-    applyPetSnapshot(currentUser.id, payload?.pets, payload?.medicineReminders);
-  }, [currentUser?.id, getAuthHeaders, applyPetSnapshot]);
+    // Guard against ephemeral cold-start empty server response clobbering cached pets
+    const cached = readCachedPetSnapshot(currentUser.id);
+    if (
+      serverPets.length === 0 &&
+      serverReminders.length === 0 &&
+      serverVaccinations.length === 0 &&
+      cached &&
+      (cached.pets.length > 0 ||
+        cached.medicineReminders.length > 0 ||
+        cached.vaccinations.length > 0)
+    ) {
+      setPets(cached.pets);
+      setMedicineReminders(cached.medicineReminders);
+      setVaccinations(cached.vaccinations);
+      return;
+    }
+
+    applyPetSnapshot(currentUser.id, serverPets, serverReminders, serverVaccinations);
+  }, [currentUser?.id, applyPetSnapshot]);
+
+  const refreshPetData = useCallback(async () => {
+    setIsSyncingPets(true);
+    try {
+      await syncPetManagementFromServer();
+    } finally {
+      setIsSyncingPets(false);
+    }
+  }, [syncPetManagementFromServer]);
 
   // Load data on user change
   useEffect(() => {
@@ -256,16 +365,21 @@ export const PetManagementProvider: React.FC<{ children: React.ReactNode }> = ({
         if (cachedSnapshot && isMounted) {
           setPets(cachedSnapshot.pets);
           setMedicineReminders(cachedSnapshot.medicineReminders);
+          setVaccinations(cachedSnapshot.vaccinations);
         }
 
+        if (isMounted) setIsLoadingPets(!cachedSnapshot);
         try {
           await syncPetManagementFromServer();
         } catch (error) {
           if (isMounted && !cachedSnapshot) {
             setPets([]);
             setMedicineReminders([]);
+            setVaccinations([]);
           }
           console.error(getErrorMessage(error, 'Failed to load pet dashboard data.'));
+        } finally {
+          if (isMounted) setIsLoadingPets(false);
         }
 
         try {
@@ -282,6 +396,7 @@ export const PetManagementProvider: React.FC<{ children: React.ReactNode }> = ({
         if (isMounted) {
           setPets([]);
           setMedicineReminders([]);
+          setVaccinations([]);
           setPriceAlerts([]);
         }
       }
@@ -289,7 +404,6 @@ export const PetManagementProvider: React.FC<{ children: React.ReactNode }> = ({
 
     void loadPetData();
 
-    // Load global data
     try {
       const storedGroupBuys = safeStorage.getItem(GROUP_BUYS_KEY);
       setGroupBuys(storedGroupBuys ? JSON.parse(storedGroupBuys) : []);
@@ -306,21 +420,59 @@ export const PetManagementProvider: React.FC<{ children: React.ReactNode }> = ({
     };
   }, [currentUser?.id, syncPetManagementFromServer]);
 
+  // Subscribe to real-time Firestore & cross-tab pet data events
   useEffect(() => {
-    const handleAppRefresh = () => {
-      if (currentUser?.id) {
-        void syncPetManagementFromServer().catch((error) => {
-          console.warn(
-            'Pet management refresh skipped:',
-            getErrorMessage(error, 'Failed to refresh pet data.')
-          );
-        });
-      }
-    };
+    if (!currentUser?.id) return;
 
+    const unsubLive = realtimeService.subscribe(
+      'USER_PROFILE_LIVE',
+      (payload: { data?: LiveUserDocument }) => {
+        const data = payload?.data;
+        if (!data) return;
+        const hasPetFields =
+          Array.isArray(data.petProfiles) ||
+          Array.isArray(data.medicineReminders) ||
+          Array.isArray(data.vaccinations);
+        if (!hasPetFields) return;
+
+        applyPetSnapshot(
+          currentUser.id,
+          Array.isArray(data.petProfiles) ? data.petProfiles : undefined,
+          Array.isArray(data.medicineReminders) ? data.medicineReminders : undefined,
+          Array.isArray(data.vaccinations) ? data.vaccinations : undefined
+        );
+      }
+    );
+
+    const unsubCrossTab = realtimeService.subscribe(
+      'PET_DATA_UPDATED',
+      (payload: {
+        userId?: string;
+        pets?: PetProfile[];
+        medicineReminders?: MedicineReminder[];
+        vaccinations?: VaccinationRecord[];
+      }) => {
+        if (!payload || String(payload.userId) !== String(currentUser.id)) return;
+        applyPetSnapshot(
+          currentUser.id,
+          payload.pets,
+          payload.medicineReminders,
+          payload.vaccinations
+        );
+      }
+    );
+
+    const handleAppRefresh = () => {
+      void syncPetManagementFromServer().catch(() => {});
+    };
     window.addEventListener('petbhai-refresh', handleAppRefresh);
-    return () => window.removeEventListener('petbhai-refresh', handleAppRefresh);
-  }, [currentUser?.id, syncPetManagementFromServer]);
+
+    return () => {
+      unsubLive();
+      unsubCrossTab();
+      window.removeEventListener('petbhai-refresh', handleAppRefresh);
+    };
+  }, [currentUser?.id, applyPetSnapshot, syncPetManagementFromServer]);
 
   // Save price alerts
   useEffect(() => {
@@ -351,7 +503,7 @@ export const PetManagementProvider: React.FC<{ children: React.ReactNode }> = ({
     }
   }, [impactStats]);
 
-  // Pet Profile Methods
+  // ---------------- Pet Profile Methods ----------------
   const addPet = useCallback(
     async (
       petData: Omit<PetProfile, 'id' | 'createdAt' | 'updatedAt' | 'weightHistory'>
@@ -360,27 +512,43 @@ export const PetManagementProvider: React.FC<{ children: React.ReactNode }> = ({
         throw new Error('Please sign in to add pets.');
       }
 
+      const normalizedPayload = {
+        ...petData,
+        birthDate: normalizeDatePayload(petData.birthDate),
+        adoptionDate: normalizeDatePayload(petData.adoptionDate),
+      };
+
+      setIsSyncingPets(true);
       try {
         const response = await apiRequest<{
           pet: PetProfile;
           pets: PetProfile[];
           medicineReminders: MedicineReminder[];
+          vaccinations?: VaccinationRecord[];
         }>(`/auth/${currentUser.id}/pets`, {
           method: 'POST',
-          headers: getAuthHeaders(),
-          body: JSON.stringify(petData),
+          headers: jsonHeaders,
+          body: JSON.stringify(normalizedPayload),
         });
 
-        applyPetSnapshot(currentUser.id, response?.pets, response?.medicineReminders);
+        applyPetSnapshot(
+          currentUser.id,
+          response?.pets,
+          response?.medicineReminders,
+          response?.vaccinations,
+          { mirrorToFirestore: true, broadcast: true }
+        );
 
         return response.pet;
       } catch (error) {
         console.error('Failed to add pet:', error);
-        toast.error(getErrorMessage(error) || 'Failed to add pet');
+        toast.error(getErrorMessage(error, 'Failed to add pet'));
         throw error;
+      } finally {
+        setIsSyncingPets(false);
       }
     },
-    [currentUser?.id, getAuthHeaders, toast, applyPetSnapshot]
+    [currentUser?.id, jsonHeaders, toast, applyPetSnapshot]
   );
 
   const updatePet = useCallback(
@@ -389,24 +557,51 @@ export const PetManagementProvider: React.FC<{ children: React.ReactNode }> = ({
         throw new Error('Please sign in to update pets.');
       }
 
-      try {
-        const response = await apiRequest<{
-          pets: PetProfile[];
-          medicineReminders: MedicineReminder[];
-        }>(`/auth/${currentUser.id}/pets/${encodeURIComponent(id)}`, {
-          method: 'PATCH',
-          headers: getAuthHeaders(),
-          body: JSON.stringify(updates),
-        });
+      const previousPets = petsRef.current;
+      const normalizedUpdates: Partial<PetProfile> = {
+        ...updates,
+        ...(updates.birthDate !== undefined
+          ? { birthDate: normalizeDatePayload(updates.birthDate) }
+          : {}),
+        ...(updates.adoptionDate !== undefined
+          ? { adoptionDate: normalizeDatePayload(updates.adoptionDate) }
+          : {}),
+      };
 
-        applyPetSnapshot(currentUser.id, response?.pets, response?.medicineReminders);
+      // Optimistic update
+      const optimisticPets = previousPets.map((p) =>
+        p.id === id ? { ...p, ...normalizedUpdates, updatedAt: new Date().toISOString() } : p
+      );
+      setPets(optimisticPets);
+      setIsSyncingPets(true);
+
+      try {
+        const response = await apiRequest<PetManagementServerResponse>(
+          `/auth/${currentUser.id}/pets/${encodeURIComponent(id)}`,
+          {
+            method: 'PATCH',
+            headers: jsonHeaders,
+            body: JSON.stringify(normalizedUpdates),
+          }
+        );
+
+        applyPetSnapshot(
+          currentUser.id,
+          response?.pets,
+          response?.medicineReminders,
+          response?.vaccinations,
+          { mirrorToFirestore: true, broadcast: true }
+        );
       } catch (error) {
+        setPets(previousPets);
         console.error('Failed to update pet:', error);
-        toast.error(getErrorMessage(error) || 'Failed to update pet');
+        toast.error(getErrorMessage(error, 'Failed to update pet'));
         throw error;
+      } finally {
+        setIsSyncingPets(false);
       }
     },
-    [currentUser?.id, getAuthHeaders, toast, applyPetSnapshot]
+    [currentUser?.id, jsonHeaders, toast, applyPetSnapshot]
   );
 
   const deletePet = useCallback(
@@ -415,23 +610,43 @@ export const PetManagementProvider: React.FC<{ children: React.ReactNode }> = ({
         throw new Error('Please sign in to delete pets.');
       }
 
-      try {
-        const response = await apiRequest<{
-          pets: PetProfile[];
-          medicineReminders: MedicineReminder[];
-        }>(`/auth/${currentUser.id}/pets/${encodeURIComponent(id)}`, {
-          method: 'DELETE',
-          headers: getAuthHeaders(),
-        });
+      const prevPets = petsRef.current;
+      const prevReminders = remindersRef.current;
+      const prevVaccinations = vaccinationsRef.current;
 
-        applyPetSnapshot(currentUser.id, response?.pets, response?.medicineReminders);
+      setPets(prevPets.filter((p) => p.id !== id));
+      setMedicineReminders(prevReminders.filter((r) => r.petId !== id));
+      setVaccinations(prevVaccinations.filter((v) => v.petId !== id));
+      setIsSyncingPets(true);
+
+      try {
+        const response = await apiRequest<PetManagementServerResponse>(
+          `/auth/${currentUser.id}/pets/${encodeURIComponent(id)}`,
+          {
+            method: 'DELETE',
+            headers: jsonHeaders,
+          }
+        );
+
+        applyPetSnapshot(
+          currentUser.id,
+          response?.pets,
+          response?.medicineReminders,
+          response?.vaccinations,
+          { mirrorToFirestore: true, broadcast: true }
+        );
       } catch (error) {
+        setPets(prevPets);
+        setMedicineReminders(prevReminders);
+        setVaccinations(prevVaccinations);
         console.error('Failed to delete pet:', error);
-        toast.error(getErrorMessage(error) || 'Failed to delete pet');
+        toast.error(getErrorMessage(error, 'Failed to delete pet'));
         throw error;
+      } finally {
+        setIsSyncingPets(false);
       }
     },
-    [currentUser?.id, getAuthHeaders, toast, applyPetSnapshot]
+    [currentUser?.id, jsonHeaders, toast, applyPetSnapshot]
   );
 
   const getPetById = useCallback((id: string) => pets.find((p) => p.id === id), [pets]);
@@ -442,48 +657,91 @@ export const PetManagementProvider: React.FC<{ children: React.ReactNode }> = ({
         throw new Error('Please sign in to update weight entries.');
       }
 
-      try {
-        const response = await apiRequest<{
-          pets: PetProfile[];
-          medicineReminders: MedicineReminder[];
-        }>(`/auth/${currentUser.id}/pets/${encodeURIComponent(petId)}/weights`, {
-          method: 'POST',
-          headers: getAuthHeaders(),
-          body: JSON.stringify({ weight }),
-        });
+      const prevPets = petsRef.current;
+      const now = new Date().toISOString();
+      setPets(
+        prevPets.map((p) =>
+          p.id === petId
+            ? {
+                ...p,
+                weight,
+                weightHistory: [...(p.weightHistory || []), { date: now, weight }],
+                updatedAt: now,
+              }
+            : p
+        )
+      );
+      setIsSyncingPets(true);
 
-        applyPetSnapshot(currentUser.id, response?.pets, response?.medicineReminders);
+      try {
+        const response = await apiRequest<PetManagementServerResponse>(
+          `/auth/${currentUser.id}/pets/${encodeURIComponent(petId)}/weights`,
+          {
+            method: 'POST',
+            headers: jsonHeaders,
+            body: JSON.stringify({ weight }),
+          }
+        );
+
+        applyPetSnapshot(
+          currentUser.id,
+          response?.pets,
+          response?.medicineReminders,
+          response?.vaccinations,
+          { mirrorToFirestore: true, broadcast: true }
+        );
       } catch (error) {
+        setPets(prevPets);
         console.error('Failed to add weight entry:', error);
-        toast.error(getErrorMessage(error) || 'Failed to add weight entry');
+        toast.error(getErrorMessage(error, 'Failed to add weight entry'));
         throw error;
+      } finally {
+        setIsSyncingPets(false);
       }
     },
-    [currentUser?.id, getAuthHeaders, toast, applyPetSnapshot]
+    [currentUser?.id, jsonHeaders, toast, applyPetSnapshot]
   );
 
-  // Medicine Reminder Methods
+  // ---------------- Medicine Reminder Methods ----------------
   const addMedicineReminder = useCallback(
     async (reminderData: Omit<MedicineReminder, 'id'>): Promise<MedicineReminder> => {
       if (!currentUser?.id) {
         throw new Error('Please sign in to add reminders.');
       }
 
-      const response = await apiRequest<{
-        reminder: MedicineReminder;
-        pets: PetProfile[];
-        medicineReminders: MedicineReminder[];
-      }>(`/auth/${currentUser.id}/reminders`, {
-        method: 'POST',
-        headers: getAuthHeaders(),
-        body: JSON.stringify(reminderData),
-      });
+      const normalizedPayload = {
+        ...reminderData,
+        startDate: normalizeDatePayload(reminderData.startDate) || new Date().toISOString(),
+        nextDueDate: normalizeDatePayload(reminderData.nextDueDate) || new Date().toISOString(),
+      };
 
-      applyPetSnapshot(currentUser.id, response?.pets, response?.medicineReminders);
+      setIsSyncingPets(true);
+      try {
+        const response = await apiRequest<
+          PetManagementServerResponse & { reminder: MedicineReminder }
+        >(`/auth/${currentUser.id}/reminders`, {
+          method: 'POST',
+          headers: jsonHeaders,
+          body: JSON.stringify(normalizedPayload),
+        });
 
-      return response.reminder;
+        applyPetSnapshot(
+          currentUser.id,
+          response?.pets,
+          response?.medicineReminders,
+          response?.vaccinations,
+          { mirrorToFirestore: true, broadcast: true }
+        );
+
+        return response.reminder;
+      } catch (error) {
+        toast.error(getErrorMessage(error, 'Failed to add reminder'));
+        throw error;
+      } finally {
+        setIsSyncingPets(false);
+      }
     },
-    [currentUser?.id, getAuthHeaders, applyPetSnapshot]
+    [currentUser?.id, jsonHeaders, toast, applyPetSnapshot]
   );
 
   const updateMedicineReminder = useCallback(
@@ -492,18 +750,44 @@ export const PetManagementProvider: React.FC<{ children: React.ReactNode }> = ({
         throw new Error('Please sign in to update reminders.');
       }
 
-      const response = await apiRequest<{
-        pets: PetProfile[];
-        medicineReminders: MedicineReminder[];
-      }>(`/auth/${currentUser.id}/reminders/${encodeURIComponent(id)}`, {
-        method: 'PATCH',
-        headers: getAuthHeaders(),
-        body: JSON.stringify(updates),
-      });
+      const prevReminders = remindersRef.current;
+      const normalizedUpdates: Partial<MedicineReminder> = {
+        ...updates,
+        ...(updates.startDate ? { startDate: normalizeDatePayload(updates.startDate) } : {}),
+        ...(updates.nextDueDate ? { nextDueDate: normalizeDatePayload(updates.nextDueDate) } : {}),
+      };
 
-      applyPetSnapshot(currentUser.id, response?.pets, response?.medicineReminders);
+      setMedicineReminders(
+        prevReminders.map((r) => (r.id === id ? { ...r, ...normalizedUpdates } : r))
+      );
+      setIsSyncingPets(true);
+
+      try {
+        const response = await apiRequest<PetManagementServerResponse>(
+          `/auth/${currentUser.id}/reminders/${encodeURIComponent(id)}`,
+          {
+            method: 'PATCH',
+            headers: jsonHeaders,
+            body: JSON.stringify(normalizedUpdates),
+          }
+        );
+
+        applyPetSnapshot(
+          currentUser.id,
+          response?.pets,
+          response?.medicineReminders,
+          response?.vaccinations,
+          { mirrorToFirestore: true, broadcast: true }
+        );
+      } catch (error) {
+        setMedicineReminders(prevReminders);
+        toast.error(getErrorMessage(error, 'Failed to update reminder'));
+        throw error;
+      } finally {
+        setIsSyncingPets(false);
+      }
     },
-    [currentUser?.id, getAuthHeaders, applyPetSnapshot]
+    [currentUser?.id, jsonHeaders, toast, applyPetSnapshot]
   );
 
   const deleteMedicineReminder = useCallback(
@@ -512,17 +796,35 @@ export const PetManagementProvider: React.FC<{ children: React.ReactNode }> = ({
         throw new Error('Please sign in to delete reminders.');
       }
 
-      const response = await apiRequest<{
-        pets: PetProfile[];
-        medicineReminders: MedicineReminder[];
-      }>(`/auth/${currentUser.id}/reminders/${encodeURIComponent(id)}`, {
-        method: 'DELETE',
-        headers: getAuthHeaders(),
-      });
+      const prevReminders = remindersRef.current;
+      setMedicineReminders(prevReminders.filter((r) => r.id !== id));
+      setIsSyncingPets(true);
 
-      applyPetSnapshot(currentUser.id, response?.pets, response?.medicineReminders);
+      try {
+        const response = await apiRequest<PetManagementServerResponse>(
+          `/auth/${currentUser.id}/reminders/${encodeURIComponent(id)}`,
+          {
+            method: 'DELETE',
+            headers: jsonHeaders,
+          }
+        );
+
+        applyPetSnapshot(
+          currentUser.id,
+          response?.pets,
+          response?.medicineReminders,
+          response?.vaccinations,
+          { mirrorToFirestore: true, broadcast: true }
+        );
+      } catch (error) {
+        setMedicineReminders(prevReminders);
+        toast.error(getErrorMessage(error, 'Failed to delete reminder'));
+        throw error;
+      } finally {
+        setIsSyncingPets(false);
+      }
     },
-    [currentUser?.id, getAuthHeaders, applyPetSnapshot]
+    [currentUser?.id, jsonHeaders, toast, applyPetSnapshot]
   );
 
   const markMedicineGiven = useCallback(
@@ -531,17 +833,31 @@ export const PetManagementProvider: React.FC<{ children: React.ReactNode }> = ({
         throw new Error('Please sign in to update reminders.');
       }
 
-      const response = await apiRequest<{
-        pets: PetProfile[];
-        medicineReminders: MedicineReminder[];
-      }>(`/auth/${currentUser.id}/reminders/${encodeURIComponent(id)}/mark-given`, {
-        method: 'POST',
-        headers: getAuthHeaders(),
-      });
+      setIsSyncingPets(true);
+      try {
+        const response = await apiRequest<PetManagementServerResponse>(
+          `/auth/${currentUser.id}/reminders/${encodeURIComponent(id)}/mark-given`,
+          {
+            method: 'POST',
+            headers: jsonHeaders,
+          }
+        );
 
-      applyPetSnapshot(currentUser.id, response?.pets, response?.medicineReminders);
+        applyPetSnapshot(
+          currentUser.id,
+          response?.pets,
+          response?.medicineReminders,
+          response?.vaccinations,
+          { mirrorToFirestore: true, broadcast: true }
+        );
+      } catch (error) {
+        toast.error(getErrorMessage(error, 'Failed to mark dose given'));
+        throw error;
+      } finally {
+        setIsSyncingPets(false);
+      }
     },
-    [currentUser?.id, getAuthHeaders, applyPetSnapshot]
+    [currentUser?.id, jsonHeaders, toast, applyPetSnapshot]
   );
 
   const getUpcomingReminders = useCallback(
@@ -568,7 +884,201 @@ export const PetManagementProvider: React.FC<{ children: React.ReactNode }> = ({
       .sort((a, b) => new Date(a.nextDueDate).getTime() - new Date(b.nextDueDate).getTime());
   }, [medicineReminders]);
 
-  // Price Alert Methods
+  // ---------------- Vaccination Methods (Server + Firestore Synced) ----------------
+  const addVaccination = useCallback(
+    async (vaccinationData: Omit<VaccinationRecord, 'id'>): Promise<VaccinationRecord> => {
+      if (!currentUser?.id) {
+        throw new Error('Please sign in to add vaccinations.');
+      }
+
+      const normalizedPayload = {
+        ...vaccinationData,
+        dateGiven: normalizeDatePayload(vaccinationData.dateGiven) || new Date().toISOString(),
+        nextDueDate:
+          normalizeDatePayload(vaccinationData.nextDueDate) ||
+          new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString(),
+      };
+
+      setIsSyncingPets(true);
+      try {
+        const response = await apiRequest<
+          PetManagementServerResponse & { vaccination: VaccinationRecord }
+        >(`/auth/${currentUser.id}/vaccinations`, {
+          method: 'POST',
+          headers: jsonHeaders,
+          body: JSON.stringify(normalizedPayload),
+        });
+
+        applyPetSnapshot(
+          currentUser.id,
+          response?.pets,
+          response?.medicineReminders,
+          response?.vaccinations,
+          { mirrorToFirestore: true, broadcast: true }
+        );
+
+        return response.vaccination;
+      } catch (error) {
+        toast.error(getErrorMessage(error, 'Failed to add vaccination'));
+        throw error;
+      } finally {
+        setIsSyncingPets(false);
+      }
+    },
+    [currentUser?.id, jsonHeaders, toast, applyPetSnapshot]
+  );
+
+  const updateVaccination = useCallback(
+    async (id: string, updates: Partial<VaccinationRecord>) => {
+      if (!currentUser?.id) {
+        throw new Error('Please sign in to update vaccinations.');
+      }
+
+      const prevVaccinations = vaccinationsRef.current;
+      const normalizedUpdates: Partial<VaccinationRecord> = {
+        ...updates,
+        ...(updates.dateGiven ? { dateGiven: normalizeDatePayload(updates.dateGiven) } : {}),
+        ...(updates.nextDueDate ? { nextDueDate: normalizeDatePayload(updates.nextDueDate) } : {}),
+      };
+
+      setVaccinations(
+        prevVaccinations.map((v) => (v.id === id ? { ...v, ...normalizedUpdates } : v))
+      );
+      setIsSyncingPets(true);
+
+      try {
+        const response = await apiRequest<PetManagementServerResponse>(
+          `/auth/${currentUser.id}/vaccinations/${encodeURIComponent(id)}`,
+          {
+            method: 'PATCH',
+            headers: jsonHeaders,
+            body: JSON.stringify(normalizedUpdates),
+          }
+        );
+
+        applyPetSnapshot(
+          currentUser.id,
+          response?.pets,
+          response?.medicineReminders,
+          response?.vaccinations,
+          { mirrorToFirestore: true, broadcast: true }
+        );
+      } catch (error) {
+        setVaccinations(prevVaccinations);
+        toast.error(getErrorMessage(error, 'Failed to update vaccination'));
+        throw error;
+      } finally {
+        setIsSyncingPets(false);
+      }
+    },
+    [currentUser?.id, jsonHeaders, toast, applyPetSnapshot]
+  );
+
+  const deleteVaccination = useCallback(
+    async (id: string) => {
+      if (!currentUser?.id) {
+        throw new Error('Please sign in to delete vaccinations.');
+      }
+
+      const prevVaccinations = vaccinationsRef.current;
+      setVaccinations(prevVaccinations.filter((v) => v.id !== id));
+      setIsSyncingPets(true);
+
+      try {
+        const response = await apiRequest<PetManagementServerResponse>(
+          `/auth/${currentUser.id}/vaccinations/${encodeURIComponent(id)}`,
+          {
+            method: 'DELETE',
+            headers: jsonHeaders,
+          }
+        );
+
+        applyPetSnapshot(
+          currentUser.id,
+          response?.pets,
+          response?.medicineReminders,
+          response?.vaccinations,
+          { mirrorToFirestore: true, broadcast: true }
+        );
+      } catch (error) {
+        setVaccinations(prevVaccinations);
+        toast.error(getErrorMessage(error, 'Failed to delete vaccination'));
+        throw error;
+      } finally {
+        setIsSyncingPets(false);
+      }
+    },
+    [currentUser?.id, jsonHeaders, toast, applyPetSnapshot]
+  );
+
+  const markVaccinationComplete = useCallback(
+    async (id: string, nextBoosterDays: number = 365) => {
+      if (!currentUser?.id) {
+        throw new Error('Please sign in to update vaccinations.');
+      }
+
+      setIsSyncingPets(true);
+      try {
+        const response = await apiRequest<PetManagementServerResponse>(
+          `/auth/${currentUser.id}/vaccinations/${encodeURIComponent(id)}/complete`,
+          {
+            method: 'POST',
+            headers: jsonHeaders,
+            body: JSON.stringify({ nextBoosterDays }),
+          }
+        );
+
+        applyPetSnapshot(
+          currentUser.id,
+          response?.pets,
+          response?.medicineReminders,
+          response?.vaccinations,
+          { mirrorToFirestore: true, broadcast: true }
+        );
+      } catch (error) {
+        toast.error(getErrorMessage(error, 'Failed to mark vaccination complete'));
+        throw error;
+      } finally {
+        setIsSyncingPets(false);
+      }
+    },
+    [currentUser?.id, jsonHeaders, toast, applyPetSnapshot]
+  );
+
+  const getUpcomingVaccinations = useCallback(
+    (daysAhead: number = 30): VaccinationRecord[] => {
+      const now = new Date();
+      const future = new Date();
+      future.setDate(future.getDate() + daysAhead);
+
+      return vaccinations
+        .filter((v) => {
+          if (v.isCompleted) return false;
+          const due = new Date(v.nextDueDate);
+          return due >= now && due <= future;
+        })
+        .sort((a, b) => new Date(a.nextDueDate).getTime() - new Date(b.nextDueDate).getTime());
+    },
+    [vaccinations]
+  );
+
+  const getOverdueVaccinations = useCallback((): VaccinationRecord[] => {
+    const now = new Date();
+    return vaccinations
+      .filter((v) => !v.isCompleted && new Date(v.nextDueDate) < now)
+      .sort((a, b) => new Date(a.nextDueDate).getTime() - new Date(b.nextDueDate).getTime());
+  }, [vaccinations]);
+
+  const getPetVaccinations = useCallback(
+    (petId: string): VaccinationRecord[] => {
+      return vaccinations
+        .filter((v) => v.petId === petId)
+        .sort((a, b) => new Date(a.nextDueDate).getTime() - new Date(b.nextDueDate).getTime());
+    },
+    [vaccinations]
+  );
+
+  // ---------------- Price Alert Methods ----------------
   const addPriceAlert = useCallback(
     (alertData: Omit<PriceAlert, 'id' | 'createdAt' | 'isTriggered'>): PriceAlert => {
       const newAlert: PriceAlert = {
@@ -615,7 +1125,7 @@ export const PetManagementProvider: React.FC<{ children: React.ReactNode }> = ({
     []
   );
 
-  // Group Buy Methods
+  // ---------------- Group Buy Methods ----------------
   const createGroupBuy = useCallback(
     (
       itemData: Omit<GroupBuyItem, 'id' | 'currentParticipants' | 'participants' | 'status'>
@@ -672,7 +1182,7 @@ export const PetManagementProvider: React.FC<{ children: React.ReactNode }> = ({
         prev.map((gb) => {
           if (gb.id !== groupBuyId) return gb;
           if (!gb.participants.includes(currentUser.id)) return gb;
-          if (gb.createdBy === currentUser.id) return gb; // Creator can't leave
+          if (gb.createdBy === currentUser.id) return gb;
 
           const newParticipants = gb.participants.filter((p) => p !== currentUser.id);
           return {
@@ -692,7 +1202,7 @@ export const PetManagementProvider: React.FC<{ children: React.ReactNode }> = ({
     return groupBuys.filter((gb) => gb.status === 'active' && new Date(gb.expiresAt) > now);
   }, [groupBuys]);
 
-  // Impact Stats Methods
+  // ---------------- Impact Stats Methods ----------------
   const incrementImpact = useCallback((key: keyof ImpactStats, amount: number = 1) => {
     setImpactStats((prev) => ({
       ...prev,
@@ -700,15 +1210,15 @@ export const PetManagementProvider: React.FC<{ children: React.ReactNode }> = ({
     }));
   }, []);
 
-  const updateImpactStats = useCallback(
-    (stats: Partial<ImpactStats>) => {
-      setImpactStats((prev) => ({ ...prev, ...stats }));
-    },
-    [setImpactStats]
-  );
+  const updateImpactStats = useCallback((stats: Partial<ImpactStats>) => {
+    setImpactStats((prev) => ({ ...prev, ...stats }));
+  }, []);
 
   const value = useMemo(
     () => ({
+      isLoadingPets,
+      isSyncingPets,
+      refreshPetData,
       pets,
       addPet,
       updatePet,
@@ -722,6 +1232,14 @@ export const PetManagementProvider: React.FC<{ children: React.ReactNode }> = ({
       markMedicineGiven,
       getUpcomingReminders,
       getOverdueReminders,
+      vaccinations,
+      addVaccination,
+      updateVaccination,
+      deleteVaccination,
+      markVaccinationComplete,
+      getUpcomingVaccinations,
+      getOverdueVaccinations,
+      getPetVaccinations,
       priceAlerts,
       addPriceAlert,
       removePriceAlert,
@@ -736,6 +1254,9 @@ export const PetManagementProvider: React.FC<{ children: React.ReactNode }> = ({
       updateImpactStats,
     }),
     [
+      isLoadingPets,
+      isSyncingPets,
+      refreshPetData,
       pets,
       addPet,
       updatePet,
@@ -749,6 +1270,14 @@ export const PetManagementProvider: React.FC<{ children: React.ReactNode }> = ({
       markMedicineGiven,
       getUpcomingReminders,
       getOverdueReminders,
+      vaccinations,
+      addVaccination,
+      updateVaccination,
+      deleteVaccination,
+      markVaccinationComplete,
+      getUpcomingVaccinations,
+      getOverdueVaccinations,
+      getPetVaccinations,
       priceAlerts,
       addPriceAlert,
       removePriceAlert,

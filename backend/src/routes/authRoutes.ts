@@ -13,6 +13,10 @@ import {
 } from '../middleware/auth';
 import { authLimiter } from '../middleware/rateLimiter';
 import { auditLog } from '../middleware/logger';
+import {
+  fetchUserProfileFromFirestore,
+  syncUserProfileToFirestore,
+} from '../services/firestoreSync';
 
 const router = Router();
 
@@ -733,8 +737,48 @@ router.post('/social', authLimiter, async (req, res) => {
     if (user) {
       let shouldPersist = false;
       ensureUserCollections(user);
-      user.name = sanitizedName;
-      shouldPersist = true;
+
+      // Hydrate from Firestore if this Lambda instance has an unpopulated user shell
+      if (
+        !user.updatedAt &&
+        !user.phone &&
+        !user.bio &&
+        (!user.petProfiles || user.petProfiles.length === 0)
+      ) {
+        const remote = await fetchUserProfileFromFirestore({
+          firebaseUid: providerUserId,
+          email: sanitizedEmail,
+          id: user.id,
+        });
+        if (remote) {
+          if (remote.name) user.name = remote.name;
+          if (remote.profilePictureUrl) user.profilePictureUrl = remote.profilePictureUrl;
+          if (remote.phone) user.phone = remote.phone;
+          if (remote.bio) user.bio = remote.bio;
+          if (remote.defaultShippingAddress)
+            user.defaultShippingAddress = remote.defaultShippingAddress;
+          if (Array.isArray(remote.wishlist)) user.wishlist = remote.wishlist;
+          if (Array.isArray(remote.favorites)) user.favorites = remote.favorites;
+          if (Array.isArray(remote.petProfiles)) user.petProfiles = remote.petProfiles;
+          if (Array.isArray(remote.medicineReminders))
+            user.medicineReminders = remote.medicineReminders;
+          if (Array.isArray(remote.vaccinations)) user.vaccinations = remote.vaccinations;
+          if (Array.isArray(remote.notifications)) user.notifications = remote.notifications;
+          if (Array.isArray(remote.orderHistory) && remote.orderHistory.length > 0) {
+            user.orderHistory = remote.orderHistory;
+          }
+          if (typeof remote.isPlusMember === 'boolean')
+            user.isPlusMember = user.isPlusMember || remote.isPlusMember;
+          if (remote.updatedAt) user.updatedAt = remote.updatedAt;
+          shouldPersist = true;
+        }
+      }
+
+      // Preserve user's custom edited display name; only default if empty
+      if (!user.name || user.name.trim().length < 2 || user.name === 'User') {
+        user.name = sanitizedName;
+        shouldPersist = true;
+      }
 
       if (!user.createdAt) {
         user.createdAt = new Date().toISOString();
@@ -760,9 +804,19 @@ router.post('/social', authLimiter, async (req, res) => {
         shouldPersist = true;
       }
 
+      if (providerUserId && !user.firebaseUid) {
+        user.firebaseUid = providerUserId;
+        shouldPersist = true;
+      }
+
       rawUser.emailVerified = true;
 
-      if (typeof photoUrl === 'string' && /^https?:\/\//.test(photoUrl)) {
+      // Preserve custom uploaded/edited avatar; only set Google photo if user has none
+      if (
+        !user.profilePictureUrl &&
+        typeof photoUrl === 'string' &&
+        /^https?:\/\//.test(photoUrl)
+      ) {
         user.profilePictureUrl = photoUrl.slice(0, 500);
         shouldPersist = true;
       }
@@ -773,20 +827,38 @@ router.post('/social', authLimiter, async (req, res) => {
         await persistChanges(res);
       }
     } else {
+      // Check Firestore first in case this is a cold Vercel instance for a returning user
+      const remote = await fetchUserProfileFromFirestore({
+        firebaseUid: providerUserId,
+        email: sanitizedEmail,
+      });
+
       user = {
         id: String(getNextUserId()),
-        name: sanitizedName,
+        name: remote?.name || sanitizedName,
         email: sanitizedEmail,
-        createdAt: new Date().toISOString(),
+        createdAt: remote?.createdAt || new Date().toISOString(),
+        updatedAt: remote?.updatedAt || new Date().toISOString(),
+        firebaseUid: providerUserId || remote?.firebaseUid,
         role: getRoleByEmail(sanitizedEmail, true) as any,
         profilePictureUrl:
-          typeof photoUrl === 'string' && /^https?:\/\//.test(photoUrl)
+          remote?.profilePictureUrl ||
+          (typeof photoUrl === 'string' && /^https?:\/\//.test(photoUrl)
             ? photoUrl.slice(0, 500)
-            : undefined,
-        wishlist: [],
-        orderHistory: [],
-        favorites: [],
-        isPlusMember: false,
+            : undefined),
+        phone: remote?.phone,
+        bio: remote?.bio,
+        defaultShippingAddress: remote?.defaultShippingAddress,
+        wishlist: Array.isArray(remote?.wishlist) ? remote!.wishlist : [],
+        orderHistory: Array.isArray(remote?.orderHistory) ? remote!.orderHistory : [],
+        favorites: Array.isArray(remote?.favorites) ? remote!.favorites : [],
+        petProfiles: Array.isArray(remote?.petProfiles) ? remote!.petProfiles : [],
+        medicineReminders: Array.isArray(remote?.medicineReminders)
+          ? remote!.medicineReminders
+          : [],
+        vaccinations: Array.isArray(remote?.vaccinations) ? remote!.vaccinations : [],
+        notifications: Array.isArray(remote?.notifications) ? remote!.notifications : [],
+        isPlusMember: Boolean(remote?.isPlusMember),
       };
 
       const rawUser = userWithAuthMetadata(user!);
@@ -804,6 +876,9 @@ router.post('/social', authLimiter, async (req, res) => {
 
     const { accessToken, refreshToken } = issueAuthSession(user!);
     await persistChanges(res);
+    syncUserProfileToFirestore(user!).catch((err) => {
+      console.warn('Firestore social login sync warning:', err);
+    });
 
     auditLog('SOCIAL_LOGIN_SUCCESS', user!.id, { email: sanitizedEmail });
     return res.json({ user: sanitizeUser(user!), token: accessToken, refreshToken });
@@ -827,7 +902,9 @@ router.post('/refresh', authLimiter, async (req, res) => {
       return sendAuthError(res, 401, 'AUTH_REFRESH_INVALID', 'Invalid or expired refresh token');
     }
 
-    const user = db.users.find((u) => Number(u.id) === Number(decoded.id));
+    const user = db.users.find(
+      (u) => String(u.id) === String(decoded.id) || Number(u.id) === Number(decoded.id)
+    );
     if (!user) {
       return sendAuthError(res, 401, 'AUTH_REFRESH_INVALID', 'Invalid refresh session');
     }
@@ -869,12 +946,14 @@ router.post('/refresh', authLimiter, async (req, res) => {
 });
 
 router.post('/logout', requireAuth, async (req: AuthRequest, res) => {
-  const requesterId = Number(req.user?.id);
-  if (!Number.isFinite(requesterId)) {
+  const requesterId = String(req.user?.id ?? '').trim();
+  if (!requesterId) {
     return res.status(400).json({ message: 'Invalid session' });
   }
 
-  const user = db.users.find((u) => Number(u.id) === requesterId);
+  const user = db.users.find(
+    (u) => String(u.id) === requesterId || Number(u.id) === Number(requesterId)
+  );
   if (!user) {
     return res.status(200).json({ success: true });
   }

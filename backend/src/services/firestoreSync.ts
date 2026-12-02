@@ -1,5 +1,6 @@
+import crypto from 'crypto';
 import { getFirebaseAdmin } from '../routes/authHelpers';
-import type { ArticleComment, Question } from '../types';
+import type { ArticleComment, Question, User } from '../types';
 
 export interface ArticleEngagementMetrics {
   viewCount?: number;
@@ -914,4 +915,185 @@ export const fetchQuestionsFromFirestore = async (
   };
 
   return withTimeout(task(), timeoutMs, []);
+};
+
+// ---------------- Durable User Profile Sync (Firestore Admin SDK) ----------------
+
+const getEmailDocKey = (email?: string): string | null => {
+  if (!email || typeof email !== 'string') return null;
+  const normalized = email.trim().toLowerCase();
+  if (!normalized) return null;
+  const hash = crypto.createHash('sha256').update(normalized).digest('hex').slice(0, 32);
+  return `u_${hash}`;
+};
+
+const getUserFirestoreDocIds = (user: {
+  firebaseUid?: string;
+  socialProviderId?: string;
+  email?: string;
+  id?: number | string;
+}): string[] => {
+  const keys = new Set<string>();
+  const uid =
+    typeof user.firebaseUid === 'string' && user.firebaseUid.trim()
+      ? user.firebaseUid.trim()
+      : typeof user.socialProviderId === 'string' && user.socialProviderId.trim()
+        ? user.socialProviderId.trim()
+        : '';
+
+  if (uid) {
+    keys.add(uid);
+  }
+  const emailKey = getEmailDocKey(user.email);
+  if (emailKey) {
+    keys.add(emailKey);
+  }
+  if (keys.size === 0 && user.id !== undefined && user.id !== null) {
+    keys.add(`id_${String(user.id)}`);
+  }
+  return Array.from(keys);
+};
+
+const buildUserFirestorePayload = (user: User): Record<string, any> => {
+  const payload: Record<string, any> = {
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    createdAt: user.createdAt,
+    updatedAt: user.updatedAt || new Date().toISOString(),
+    firebaseUid: user.firebaseUid || user.socialProviderId || undefined,
+    profilePictureUrl: user.profilePictureUrl ?? '',
+    phone: user.phone ?? '',
+    bio: user.bio ?? '',
+    defaultShippingAddress: user.defaultShippingAddress,
+    wishlist: Array.isArray(user.wishlist) ? user.wishlist : [],
+    favorites: Array.isArray(user.favorites) ? user.favorites : [],
+    isPlusMember: Boolean(user.isPlusMember),
+    role: user.role || 'customer',
+    socialProvider: user.socialProvider,
+    petProfiles: Array.isArray(user.petProfiles) ? user.petProfiles : [],
+    medicineReminders: Array.isArray(user.medicineReminders) ? user.medicineReminders : [],
+    vaccinations: Array.isArray(user.vaccinations) ? user.vaccinations : [],
+    notifications: Array.isArray(user.notifications) ? user.notifications.slice(0, 100) : [],
+    orderHistory: Array.isArray(user.orderHistory) ? user.orderHistory.slice(0, 50) : [],
+  };
+
+  return cleanUndefined(payload);
+};
+
+/**
+ * Persists non-sensitive user profile, pets, reminders, vaccinations, wishlist,
+ * favorites, and notifications to Cloud Firestore so edits survive Vercel
+ * serverless cold starts and sync live to authenticated clients.
+ */
+export const syncUserProfileToFirestore = async (
+  user: User,
+  timeoutMs: number = DEFAULT_FIRESTORE_TIMEOUT_MS
+): Promise<boolean> => {
+  if (isTestEnvironment() || !user) return false;
+
+  const docIds = getUserFirestoreDocIds(user);
+  if (docIds.length === 0) return false;
+
+  const payload = buildUserFirestorePayload(user);
+
+  const task = async (): Promise<boolean> => {
+    const firestore = await getAdminFirestore();
+    if (!firestore) return false;
+
+    try {
+      await Promise.all(
+        docIds.map((docId) =>
+          firestore.collection('users').doc(docId).set(payload, { merge: true })
+        )
+      );
+      return true;
+    } catch (error) {
+      if (isCredentialError(error)) adminCredentialsUnavailable = true;
+      console.warn('Firestore syncUserProfile failed (non-fatal):', error);
+      return false;
+    }
+  };
+
+  return withTimeout(task(), timeoutMs, false);
+};
+
+/**
+ * Hydrates a user profile from Cloud Firestore on Vercel serverless cold starts
+ * so previously saved profile fields, pets, reminders, and vaccinations are never lost.
+ */
+export const fetchUserProfileFromFirestore = async (
+  lookup: {
+    firebaseUid?: string;
+    socialProviderId?: string;
+    email?: string;
+    id?: number | string;
+  },
+  timeoutMs: number = DEFAULT_FIRESTORE_TIMEOUT_MS
+): Promise<Partial<User> | null> => {
+  if (isTestEnvironment()) return null;
+
+  const docIds = getUserFirestoreDocIds(lookup);
+  if (docIds.length === 0) return null;
+
+  const task = async (): Promise<Partial<User> | null> => {
+    const firestore = await getAdminFirestore();
+    if (!firestore) return null;
+
+    try {
+      let bestDoc: Record<string, any> | null = null;
+      let bestUpdatedAt = -1;
+
+      for (const docId of docIds) {
+        const snap = await firestore.collection('users').doc(docId).get();
+        if (snap.exists) {
+          const data = snap.data() || null;
+          if (data) {
+            const ts = typeof data.updatedAt === 'string' ? Date.parse(data.updatedAt) : 0;
+            const safeTs = Number.isFinite(ts) ? ts : 0;
+            if (!bestDoc || safeTs >= bestUpdatedAt) {
+              bestDoc = data;
+              bestUpdatedAt = safeTs;
+            }
+          }
+        }
+      }
+
+      if (!bestDoc) return null;
+
+      return {
+        name: typeof bestDoc.name === 'string' && bestDoc.name.trim() ? bestDoc.name : undefined,
+        createdAt: typeof bestDoc.createdAt === 'string' ? bestDoc.createdAt : undefined,
+        updatedAt: typeof bestDoc.updatedAt === 'string' ? bestDoc.updatedAt : undefined,
+        firebaseUid: typeof bestDoc.firebaseUid === 'string' ? bestDoc.firebaseUid : undefined,
+        profilePictureUrl:
+          typeof bestDoc.profilePictureUrl === 'string' && bestDoc.profilePictureUrl.length > 0
+            ? bestDoc.profilePictureUrl
+            : undefined,
+        phone:
+          typeof bestDoc.phone === 'string' && bestDoc.phone.length > 0 ? bestDoc.phone : undefined,
+        bio: typeof bestDoc.bio === 'string' && bestDoc.bio.length > 0 ? bestDoc.bio : undefined,
+        defaultShippingAddress:
+          bestDoc.defaultShippingAddress && typeof bestDoc.defaultShippingAddress === 'object'
+            ? bestDoc.defaultShippingAddress
+            : undefined,
+        wishlist: Array.isArray(bestDoc.wishlist) ? bestDoc.wishlist : undefined,
+        favorites: Array.isArray(bestDoc.favorites) ? bestDoc.favorites : undefined,
+        isPlusMember: typeof bestDoc.isPlusMember === 'boolean' ? bestDoc.isPlusMember : undefined,
+        petProfiles: Array.isArray(bestDoc.petProfiles) ? bestDoc.petProfiles : undefined,
+        medicineReminders: Array.isArray(bestDoc.medicineReminders)
+          ? bestDoc.medicineReminders
+          : undefined,
+        vaccinations: Array.isArray(bestDoc.vaccinations) ? bestDoc.vaccinations : undefined,
+        notifications: Array.isArray(bestDoc.notifications) ? bestDoc.notifications : undefined,
+        orderHistory: Array.isArray(bestDoc.orderHistory) ? bestDoc.orderHistory : undefined,
+      };
+    } catch (error) {
+      if (isCredentialError(error)) adminCredentialsUnavailable = true;
+      console.warn('Firestore fetchUserProfile failed (non-fatal):', error);
+      return null;
+    }
+  };
+
+  return withTimeout(task(), timeoutMs, null);
 };

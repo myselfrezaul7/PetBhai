@@ -80,6 +80,7 @@ export class ApiRequestError extends Error {
 
 type ApiRequestOptions = RequestInit & {
   timeoutMs?: number;
+  skipAuthRefresh?: boolean;
 };
 
 const SESSION_STORAGE_KEY = 'petbhai_session_id';
@@ -119,6 +120,126 @@ const getStoredAuthToken = (): string | null => {
     return null;
   }
 };
+
+const getStoredRefreshToken = (): string | null => {
+  try {
+    return safeStorage.getItem('petbhai_refresh_token');
+  } catch {
+    return null;
+  }
+};
+
+const isAuthRefreshExcludedPath = (path: string): boolean => {
+  const lower = path.toLowerCase();
+  return (
+    lower.includes('/auth/refresh') ||
+    lower.includes('/auth/login') ||
+    lower.includes('/auth/signup') ||
+    lower.includes('/auth/register') ||
+    lower.includes('/auth/social') ||
+    lower.includes('/auth/logout')
+  );
+};
+
+const isTokenExpiringSoon = (token: string, bufferSeconds = 30): boolean => {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return false;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=');
+    const decoded = JSON.parse(atob(padded)) as { exp?: number };
+    if (typeof decoded.exp !== 'number') return false;
+    return decoded.exp * 1000 <= Date.now() + bufferSeconds * 1000;
+  } catch {
+    return false;
+  }
+};
+
+export interface RefreshedSessionPayload {
+  token: string;
+  refreshToken?: string;
+  user?: Record<string, unknown>;
+}
+
+let inFlightRefreshPromise: Promise<RefreshedSessionPayload | null> | null = null;
+
+/**
+ * Single-flight JWT refresh shared across all API consumers (AuthContext,
+ * PetManagementContext, ProfilePage, etc.) so concurrent 401s never race
+ * and revoke each other's rotated refresh tokens.
+ */
+export async function refreshAccessToken(): Promise<RefreshedSessionPayload | null> {
+  if (inFlightRefreshPromise) {
+    return inFlightRefreshPromise;
+  }
+
+  const refreshToken = getStoredRefreshToken();
+  if (!refreshToken) {
+    return null;
+  }
+
+  inFlightRefreshPromise = (async () => {
+    try {
+      const response = await executeRawRequest<RefreshedSessionPayload>('/auth/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refreshToken }),
+        timeoutMs: 12000,
+        skipAuthRefresh: true,
+      });
+
+      if (!response?.token) {
+        return null;
+      }
+
+      try {
+        safeStorage.setItem('petbhai_token', response.token);
+        if (response.refreshToken) {
+          safeStorage.setItem('petbhai_refresh_token', response.refreshToken);
+        }
+        if (response.user && typeof response.user === 'object') {
+          const existingRaw = safeStorage.getItem('petbhai_currentUser');
+          let mergedUser: Record<string, unknown> = response.user;
+          if (existingRaw) {
+            try {
+              const existing = JSON.parse(existingRaw) as Record<string, unknown>;
+              const existingTs =
+                typeof existing.updatedAt === 'string' ? Date.parse(existing.updatedAt) : 0;
+              const incomingTs =
+                typeof response.user.updatedAt === 'string'
+                  ? Date.parse(response.user.updatedAt)
+                  : 0;
+              if (existingTs > incomingTs) {
+                mergedUser = { ...response.user, ...existing };
+              }
+            } catch {
+              // keep incoming user
+            }
+          }
+          safeStorage.setItem('petbhai_currentUser', JSON.stringify(mergedUser));
+        }
+
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('petbhai:session-refreshed', {
+              detail: response,
+            })
+          );
+        }
+      } catch {
+        // ignore storage errors
+      }
+
+      return response;
+    } catch {
+      return null;
+    } finally {
+      inFlightRefreshPromise = null;
+    }
+  })();
+
+  return inFlightRefreshPromise;
+}
 
 export const getErrorMessage = (
   error: unknown,
@@ -166,13 +287,19 @@ const parseResponseBody = async (response: Response): Promise<unknown> => {
   }
 };
 
-export async function apiRequest<T>(path: string, options: ApiRequestOptions = {}): Promise<T> {
-  const { timeoutMs = 15000, headers, ...requestOptions } = options;
+async function executeRawRequest<T>(
+  path: string,
+  options: ApiRequestOptions = {},
+  overrideToken?: string
+): Promise<T> {
+  const { timeoutMs = 15000, headers, skipAuthRefresh: _skip, ...requestOptions } = options;
   const requestHeaders = new Headers(headers);
   requestHeaders.set('X-Requested-With', 'XMLHttpRequest');
   requestHeaders.set('X-Session-Id', getSessionId());
 
-  if (!requestHeaders.has('Authorization')) {
+  if (overrideToken) {
+    requestHeaders.set('Authorization', `Bearer ${overrideToken}`);
+  } else if (!requestHeaders.has('Authorization')) {
     const token = getStoredAuthToken();
     if (token) {
       requestHeaders.set('Authorization', `Bearer ${token}`);
@@ -241,5 +368,38 @@ export async function apiRequest<T>(path: string, options: ApiRequestOptions = {
     throw error;
   } finally {
     window.clearTimeout(timeoutId);
+  }
+}
+
+export async function apiRequest<T>(path: string, options: ApiRequestOptions = {}): Promise<T> {
+  const shouldAttemptAuthRefresh = !options.skipAuthRefresh && !isAuthRefreshExcludedPath(path);
+
+  // Proactively refresh an access token within 30s of expiry when we hold a refresh token
+  let activeTokenOverride: string | undefined;
+  if (shouldAttemptAuthRefresh) {
+    const currentToken = getStoredAuthToken();
+    if (currentToken && isTokenExpiringSoon(currentToken, 30) && getStoredRefreshToken()) {
+      const refreshed = await refreshAccessToken();
+      if (refreshed?.token) {
+        activeTokenOverride = refreshed.token;
+      }
+    }
+  }
+
+  try {
+    return await executeRawRequest<T>(path, options, activeTokenOverride);
+  } catch (error) {
+    if (
+      shouldAttemptAuthRefresh &&
+      error instanceof ApiRequestError &&
+      error.statusCode === 401 &&
+      getStoredRefreshToken()
+    ) {
+      const refreshed = await refreshAccessToken();
+      if (refreshed?.token) {
+        return executeRawRequest<T>(path, options, refreshed.token);
+      }
+    }
+    throw error;
   }
 }

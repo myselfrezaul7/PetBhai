@@ -1,4 +1,4 @@
-import { safeStorage, safeSessionStorage } from '../lib/storage';
+import { safeStorage } from '../lib/storage';
 import React, {
   createContext,
   useState,
@@ -10,14 +10,21 @@ import React, {
 } from 'react';
 import type { User, Order } from '../types';
 import { sanitizeInput, validateId } from '../lib/security';
-import { apiRequest, ApiRequestError, getErrorMessage } from '../services/apiClient';
+import {
+  apiRequest,
+  ApiRequestError,
+  getErrorMessage,
+  refreshAccessToken,
+} from '../services/apiClient';
+import { realtimeService } from '../services/realtimeService';
+import { userRealtimeSync, type LiveUserDocument } from '../services/userRealtimeSync';
 import { useToast } from './ToastContext';
 
 const CURRENT_USER_STORAGE_KEY = 'petbhai_currentUser';
 const TOKEN_STORAGE_KEY = 'petbhai_token';
 const REFRESH_TOKEN_STORAGE_KEY = 'petbhai_refresh_token';
 const TOKEN_EXPIRY_SKEW_MS = 30_000;
-const PROFILE_FETCH_COOLDOWN_MS = 60_000;
+const PROFILE_FETCH_COOLDOWN_MS = 45_000;
 const ADMIN_EMAILS = ['petbhaibd@gmail.com', 'rsrezaul55@gmail.com'];
 
 interface AuthResponse {
@@ -96,12 +103,66 @@ const isTokenExpired = (token: string): boolean => {
   return expiryMs <= Date.now() + TOKEN_EXPIRY_SKEW_MS;
 };
 
+const parseTimestampMs = (iso?: string): number => {
+  if (!iso || typeof iso !== 'string') return 0;
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : 0;
+};
+
+/**
+ * Merges an incoming server/live profile with the current local state while
+ * preventing an older/cold-start blank payload from clobbering fresher local edits.
+ */
+const mergeUserSafely = (current: User | null, incoming: User): User => {
+  const normalizedIncoming: User = {
+    ...incoming,
+    role: isAdminEmail(incoming.email) ? 'super_admin' : incoming.role,
+    wishlist: Array.isArray(incoming.wishlist) ? incoming.wishlist : [],
+    orderHistory: Array.isArray(incoming.orderHistory) ? incoming.orderHistory : [],
+    favorites: Array.isArray(incoming.favorites) ? incoming.favorites : [],
+  };
+
+  if (!current || String(current.id) !== String(normalizedIncoming.id)) {
+    return normalizedIncoming;
+  }
+
+  const currentTs = parseTimestampMs(current.updatedAt);
+  const incomingTs = parseTimestampMs(normalizedIncoming.updatedAt);
+
+  // If local state is strictly newer than an older/cold-start server response, preserve local edits
+  if (currentTs > 0 && currentTs > incomingTs) {
+    return {
+      ...normalizedIncoming,
+      name: current.name || normalizedIncoming.name,
+      profilePictureUrl: current.profilePictureUrl ?? normalizedIncoming.profilePictureUrl,
+      phone: current.phone ?? normalizedIncoming.phone,
+      bio: current.bio ?? normalizedIncoming.bio,
+      defaultShippingAddress:
+        current.defaultShippingAddress ?? normalizedIncoming.defaultShippingAddress,
+      wishlist:
+        current.wishlist.length > 0 || normalizedIncoming.wishlist.length === 0
+          ? current.wishlist
+          : normalizedIncoming.wishlist,
+      favorites:
+        current.favorites.length > 0 || normalizedIncoming.favorites.length === 0
+          ? current.favorites
+          : normalizedIncoming.favorites,
+      orderHistory:
+        normalizedIncoming.orderHistory.length >= current.orderHistory.length
+          ? normalizedIncoming.orderHistory
+          : current.orderHistory,
+      updatedAt: current.updatedAt,
+    };
+  }
+
+  return normalizedIncoming;
+};
+
 const getInitialCurrentUser = (): User | null => {
   try {
     const user = safeStorage.getItem(CURRENT_USER_STORAGE_KEY);
     if (user) {
       const parsed = JSON.parse(user);
-      // Validate basic user structure
       if (
         parsed &&
         typeof parsed === 'object' &&
@@ -110,7 +171,6 @@ const getInitialCurrentUser = (): User | null => {
       ) {
         return parsed;
       }
-      // Clear invalid data
       console.warn('Invalid current user data in safeStorage, clearing');
       safeStorage.removeItem(CURRENT_USER_STORAGE_KEY);
     }
@@ -129,6 +189,8 @@ const getInitialCurrentUser = (): User | null => {
 interface AuthContextType {
   currentUser: User | null;
   isAuthenticated: boolean;
+  isSyncingProfile: boolean;
+  lastSyncedAt: string | null;
   login: (
     email: string,
     password: string,
@@ -190,6 +252,8 @@ const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [currentUser, setCurrentUser] = useState<User | null>(getInitialCurrentUser);
+  const [isSyncingProfile, setIsSyncingProfile] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const toast = useToast();
 
   const wishlistMutationRef = useRef(false);
@@ -198,9 +262,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const inFlightSubscription = useRef(false);
   const isFetchingProfileRef = useRef(false);
   const lastProfileFetchTimeRef = useRef(0);
+  const currentUserRef = useRef<User | null>(currentUser);
+  currentUserRef.current = currentUser;
 
   const clearSession = useCallback(() => {
+    userRealtimeSync.stop();
     setCurrentUser(null);
+    setLastSyncedAt(null);
     clearAuthStorage();
   }, []);
 
@@ -218,45 +286,90 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       safeStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, data.refreshToken);
     }
 
-    setCurrentUser(data.user);
+    setCurrentUser((prev) => mergeUserSafely(prev, data.user));
+    setLastSyncedAt(new Date().toISOString());
     return data.user;
   }, []);
 
   const refreshSession = useCallback(async (): Promise<boolean> => {
-    // Return existing inflight promise if available
-    if ((window as any)._inflightRefreshPromise) {
-      return (window as any)._inflightRefreshPromise;
+    const refreshed = await refreshAccessToken();
+    if (refreshed?.token) {
+      if (refreshed.user) {
+        setCurrentUser((prev) => mergeUserSafely(prev, refreshed.user as unknown as User));
+      }
+      return true;
     }
+    return false;
+  }, []);
 
-    const refreshToken = getStoredRefreshToken();
-    if (!refreshToken) {
-      return false;
-    }
-
-    const refreshTask = async () => {
-      try {
-        const data = await apiRequest<AuthResponse>('/auth/refresh', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ refreshToken }),
-        });
-
-        persistSession(data);
-        return true;
-      } catch (error) {
-        const isRetryable = error instanceof ApiRequestError && error.retryable;
-        if (!isRetryable) {
-          clearSession();
-        }
-        return false;
-      } finally {
-        (window as any)._inflightRefreshPromise = null;
+  // Listen to background refreshes performed directly by apiClient
+  useEffect(() => {
+    const handleSessionRefreshed = (event: Event) => {
+      const detail = (event as CustomEvent<{ user?: User }>).detail;
+      if (detail?.user) {
+        setCurrentUser((prev) => mergeUserSafely(prev, detail.user!));
       }
     };
+    window.addEventListener('petbhai:session-refreshed', handleSessionRefreshed);
+    return () => window.removeEventListener('petbhai:session-refreshed', handleSessionRefreshed);
+  }, []);
 
-    (window as any)._inflightRefreshPromise = refreshTask();
-    return (window as any)._inflightRefreshPromise;
-  }, [clearSession, persistSession]);
+  // Manage foreground user Firestore real-time sync & cross-tab profile sync
+  useEffect(() => {
+    if (!currentUser?.id) {
+      userRealtimeSync.stop();
+      return;
+    }
+
+    userRealtimeSync.start();
+
+    const unsubLiveProfile = realtimeService.subscribe(
+      'USER_PROFILE_LIVE',
+      (payload: { uid?: string; data?: LiveUserDocument }) => {
+        const docData = payload?.data;
+        if (!docData) return;
+
+        setCurrentUser((prev) => {
+          if (!prev) return prev;
+          const prevTs = parseTimestampMs(prev.updatedAt);
+          const incomingTs = parseTimestampMs(docData.updatedAt);
+          if (incomingTs > 0 && prevTs > incomingTs) {
+            return prev;
+          }
+
+          return {
+            ...prev,
+            name: docData.name || prev.name,
+            profilePictureUrl:
+              typeof docData.profilePictureUrl === 'string'
+                ? docData.profilePictureUrl || undefined
+                : prev.profilePictureUrl,
+            phone: typeof docData.phone === 'string' ? docData.phone : prev.phone,
+            bio: typeof docData.bio === 'string' ? docData.bio : prev.bio,
+            defaultShippingAddress: docData.defaultShippingAddress ?? prev.defaultShippingAddress,
+            wishlist: Array.isArray(docData.wishlist) ? docData.wishlist : prev.wishlist,
+            favorites: Array.isArray(docData.favorites) ? docData.favorites : prev.favorites,
+            isPlusMember:
+              typeof docData.isPlusMember === 'boolean' ? docData.isPlusMember : prev.isPlusMember,
+            updatedAt: docData.updatedAt || prev.updatedAt,
+          };
+        });
+        setLastSyncedAt(new Date().toISOString());
+      }
+    );
+
+    const unsubCrossTab = realtimeService.subscribe('USER_PROFILE_UPDATED', (updated: User) => {
+      if (updated && updated.id) {
+        setCurrentUser((prev) => mergeUserSafely(prev, updated));
+        setLastSyncedAt(new Date().toISOString());
+      }
+    });
+
+    return () => {
+      unsubLiveProfile();
+      unsubCrossTab();
+    };
+  }, [currentUser?.id]);
 
   useEffect(() => {
     const token = getStoredToken();
@@ -350,9 +463,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             Authorization: `Bearer ${token}`,
           },
           signal: controller.signal,
+          skipAuthRefresh: true,
         });
         clearTimeout(timeoutId);
-      } catch (err) {
+      } catch {
         // Ignore timeout or network errors during logout
       }
     }
@@ -362,67 +476,30 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const protectedApiRequest = useCallback(
     async <T,>(path: string, options: RequestInit = {}): Promise<T> => {
       const token = getStoredToken();
-      if (!token) {
+      const refreshToken = getStoredRefreshToken();
+      if (!token && !refreshToken) {
         clearSession();
         throw new Error('Session expired. Please sign in again.');
       }
 
-      let accessToken = token;
-
-      if (isTokenExpired(accessToken)) {
-        const refreshed = await refreshSession();
-        if (!refreshed) {
-          throw new Error('Session expired. Please sign in again.');
-        }
-        const updatedToken = getStoredToken();
-        if (!updatedToken) {
-          throw new Error('Session expired. Please sign in again.');
-        }
-        accessToken = updatedToken;
-      }
-
-      const mergedHeaders = {
-        ...(options.headers || {}),
-        Authorization: `Bearer ${accessToken}`,
-      };
-
       try {
-        return await apiRequest<T>(path, {
-          ...options,
-          headers: mergedHeaders,
-        });
+        // apiClient handles proactive token refresh + single-flight 401 retry automatically
+        return await apiRequest<T>(path, options);
       } catch (error) {
         if (error instanceof ApiRequestError && error.statusCode === 401) {
-          const refreshed = await refreshSession();
-          if (!refreshed) {
-            throw new Error('Session expired. Please sign in again.');
-          }
-
-          const retriedToken = getStoredToken();
-          if (!retriedToken) {
-            throw new Error('Session expired. Please sign in again.');
-          }
-
-          return await apiRequest<T>(path, {
-            ...options,
-            headers: {
-              ...(options.headers || {}),
-              Authorization: `Bearer ${retriedToken}`,
-            },
-          });
+          clearSession();
+          throw new Error('Session expired. Please sign in again.');
         }
-
         throw error;
       }
     },
-    [clearSession, refreshSession]
+    [clearSession]
   );
 
   const fetchProfile = useCallback(
     async (options?: { silent?: boolean }): Promise<User> => {
       try {
-        const endpoint = '/auth/me';
-        const profile = await protectedApiRequest<User>(endpoint, {
+        const profile = await protectedApiRequest<User>('/auth/me', {
           method: 'GET',
         });
 
@@ -430,8 +507,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           profile.role = 'super_admin';
         }
 
-        setCurrentUser(profile);
-        return profile;
+        const merged = mergeUserSafely(currentUserRef.current, profile);
+        setCurrentUser(merged);
+        setLastSyncedAt(new Date().toISOString());
+        return merged;
       } catch (err) {
         console.error('fetchProfile error: ', err);
         const isApiError = err instanceof ApiRequestError;
@@ -445,7 +524,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           throw err;
         }
 
-        // Surface non-retryable API errors to the user instead of failing silently in background
         if (isApiError && !retryable) {
           if (!options?.silent) {
             toast.error(getErrorMessage(err, 'Failed to sync profile data.'));
@@ -623,24 +701,71 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         phone: string;
       };
     }): Promise<User> => {
-      if (!currentUser) throw new Error('No user logged in');
+      const previousUser = currentUserRef.current;
+      if (!previousUser) throw new Error('No user logged in');
+
+      const optimisticTimestamp = new Date().toISOString();
+      const optimisticUser: User = {
+        ...previousUser,
+        ...updatedData,
+        defaultShippingAddress: updatedData.defaultShippingAddress
+          ? {
+              ...(previousUser.defaultShippingAddress || {
+                fullName: '',
+                address: '',
+                city: '',
+                phone: '',
+              }),
+              ...updatedData.defaultShippingAddress,
+            }
+          : previousUser.defaultShippingAddress,
+        updatedAt: optimisticTimestamp,
+      };
+
+      setCurrentUser(optimisticUser);
+      setIsSyncingProfile(true);
 
       try {
-        const updatedUser = await protectedApiRequest<User>(`/auth/${currentUser.id}`, {
+        const updatedUser = await protectedApiRequest<User>('/auth/me', {
           method: 'PUT',
           headers: {
             'Content-Type': 'application/json',
           },
           body: JSON.stringify(updatedData),
         });
-        setCurrentUser(updatedUser);
-        return updatedUser;
+
+        const finalUser: User = {
+          ...optimisticUser,
+          ...updatedUser,
+          updatedAt: updatedUser.updatedAt || optimisticTimestamp,
+        };
+
+        setCurrentUser(finalUser);
+        setLastSyncedAt(new Date().toISOString());
+        realtimeService.broadcast('USER_PROFILE_UPDATED', finalUser);
+
+        // Mirror non-privileged fields to Firestore for real-time cross-device durability
+        void userRealtimeSync.mirrorUserFields({
+          name: finalUser.name,
+          email: finalUser.email,
+          profilePictureUrl: finalUser.profilePictureUrl ?? '',
+          phone: finalUser.phone ?? '',
+          bio: finalUser.bio ?? '',
+          defaultShippingAddress: finalUser.defaultShippingAddress,
+          updatedAt: finalUser.updatedAt,
+        });
+
+        return finalUser;
       } catch (error) {
+        // Roll back optimistic state on failure
+        setCurrentUser(previousUser);
         console.error('Update profile error:', error);
         throw error;
+      } finally {
+        setIsSyncingProfile(false);
       }
     },
-    [currentUser, protectedApiRequest]
+    [protectedApiRequest]
   );
 
   const changePassword = useCallback(
@@ -687,11 +812,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     async (productId: number) => {
       if (!currentUser || inFlightWishlist.current.has(productId)) return;
 
-      // Optimistic update
+      const nextWishlist = (currentUser.wishlist ?? []).includes(productId)
+        ? (currentUser.wishlist ?? [])
+        : [...(currentUser.wishlist ?? []), productId];
+
       setCurrentUser((prev) =>
-        prev && !(prev.wishlist ?? []).includes(productId)
-          ? { ...prev, wishlist: [...(prev.wishlist ?? []), productId] }
-          : prev
+        prev ? { ...prev, wishlist: nextWishlist, updatedAt: new Date().toISOString() } : prev
       );
 
       inFlightWishlist.current.add(productId);
@@ -705,6 +831,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           },
           body: JSON.stringify({ productId }),
         });
+        void userRealtimeSync.mirrorUserFields({ wishlist: nextWishlist });
       } catch (err) {
         console.error('Failed to sync wishlist', err);
         setCurrentUser((prev) =>
@@ -725,10 +852,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     async (productId: number) => {
       if (!currentUser || inFlightWishlist.current.has(productId)) return;
 
+      const nextWishlist = (currentUser.wishlist ?? []).filter((id) => id !== productId);
       setCurrentUser((prev) =>
-        prev && (prev.wishlist ?? []).includes(productId)
-          ? { ...prev, wishlist: (prev.wishlist ?? []).filter((id) => id !== productId) }
-          : prev
+        prev ? { ...prev, wishlist: nextWishlist, updatedAt: new Date().toISOString() } : prev
       );
 
       inFlightWishlist.current.add(productId);
@@ -738,6 +864,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         await protectedApiRequest<unknown>(`/auth/${currentUser.id}/wishlist/${productId}`, {
           method: 'DELETE',
         });
+        void userRealtimeSync.mirrorUserFields({ wishlist: nextWishlist });
       } catch (err) {
         console.error('Failed to sync wishlist removal', err);
         setCurrentUser((prev) =>
@@ -757,12 +884,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (!currentUser || inFlightFavorites.current.has(animalId)) return;
       if (!validateId(animalId)) return;
       if ((currentUser.favorites ?? []).includes(animalId)) return;
-
-      // Limit favorites size to prevent abuse
       if ((currentUser.favorites ?? []).length >= 100) return;
 
+      const nextFavorites = [...(currentUser.favorites ?? []), animalId];
       setCurrentUser((prev) =>
-        prev ? { ...prev, favorites: [...(prev.favorites ?? []), animalId] } : prev
+        prev ? { ...prev, favorites: nextFavorites, updatedAt: new Date().toISOString() } : prev
       );
       inFlightFavorites.current.add(animalId);
 
@@ -774,6 +900,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           },
           body: JSON.stringify({ animalId }),
         });
+        void userRealtimeSync.mirrorUserFields({ favorites: nextFavorites });
       } catch (err) {
         console.error('Failed to sync favorite', err);
         setCurrentUser((prev) =>
@@ -794,8 +921,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (!currentUser || inFlightFavorites.current.has(animalId)) return;
       if (!validateId(animalId)) return;
 
+      const nextFavorites = (currentUser.favorites ?? []).filter((id) => id !== animalId);
       setCurrentUser((prev) =>
-        prev ? { ...prev, favorites: (prev.favorites ?? []).filter((id) => id !== animalId) } : prev
+        prev ? { ...prev, favorites: nextFavorites, updatedAt: new Date().toISOString() } : prev
       );
       inFlightFavorites.current.add(animalId);
 
@@ -803,6 +931,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         await protectedApiRequest<unknown>(`/auth/${currentUser.id}/favorites/${animalId}`, {
           method: 'DELETE',
         });
+        void userRealtimeSync.mirrorUserFields({ favorites: nextFavorites });
       } catch (err) {
         console.error('Failed to sync unfavorite', err);
         setCurrentUser((prev) =>
@@ -847,7 +976,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return { ...prev, orderHistory: [order, ...limitedHistory] };
       });
 
-      // Persist to backend
       try {
         await protectedApiRequest<unknown>(`/auth/${currentUser.id}/orders`, {
           method: 'POST',
@@ -856,11 +984,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           },
           body: JSON.stringify(order),
         });
-        // Phase D: Real-time behavior - converge with backend timeline immediately
-        await fetchProfile().catch(() => undefined);
+        await fetchProfile({ silent: true }).catch(() => undefined);
       } catch (err) {
-        // Order is still recorded locally even if backend sync fails.
-        // This ensures the user sees their order immediately.
         console.error('Failed to sync order to backend', err);
         toast.error('Order synced locally, but failed to save to server.');
       }
@@ -874,7 +999,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return;
     }
 
-    void fetchProfile().catch(() => undefined);
+    void fetchProfile({ silent: true }).catch(() => undefined);
   }, [currentUser, fetchProfile]);
 
   const value = useMemo(() => {
@@ -885,6 +1010,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return {
       currentUser,
       isAuthenticated,
+      isSyncingProfile,
+      lastSyncedAt,
       login,
       logout,
       signup,
@@ -902,6 +1029,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   }, [
     currentUser,
+    isSyncingProfile,
+    lastSyncedAt,
     login,
     logout,
     signup,

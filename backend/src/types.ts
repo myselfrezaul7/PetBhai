@@ -97,6 +97,18 @@ export interface MedicineReminderRecord {
   notificationEnabled: boolean;
 }
 
+export interface VaccinationRecord {
+  id: string;
+  petId: string;
+  vaccineName: string;
+  dateGiven: string;
+  nextDueDate: string;
+  vetName?: string;
+  notes?: string;
+  isCompleted: boolean;
+  reminderSent?: boolean;
+}
+
 export type AnimalStatus =
   | 'Available'
   | 'Pending'
@@ -142,6 +154,8 @@ export interface User {
   name: string;
   email: string;
   createdAt?: string;
+  updatedAt?: string;
+  firebaseUid?: string;
   password?: string;
   profilePictureUrl?: string;
   phone?: string;
@@ -168,8 +182,10 @@ export interface User {
   };
   petProfiles?: PetProfileRecord[];
   medicineReminders?: MedicineReminderRecord[];
+  vaccinations?: VaccinationRecord[];
   bannedAt?: string;
   banReason?: string;
+  _needsFirestoreHydration?: boolean;
 }
 
 export interface AdminUsersSummary {

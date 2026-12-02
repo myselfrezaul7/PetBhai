@@ -1,8 +1,234 @@
 rules_version = '2';
 
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Collection: users
+// Document ID: {userId} (Firebase Auth UID for signed-in users; server-only u_<hash> for email-only users)
+// Fields:
+//   - id: number or string (optional) - backend user ID
+//   - name: string (required, 1..100 chars) - display name
+//   - email: string (optional, <= 254 chars) - user email (private PII, owner read-only)
+//   - createdAt: string (optional, <= 64 chars) - ISO creation timestamp
+//   - updatedAt: string (optional, <= 64 chars) - ISO last update timestamp
+//   - firebaseUid: string (optional, <= 128 chars) - immutable owner Firebase UID
+//   - profilePictureUrl: string (optional, <= 250000 chars) - https URL or compressed data:image/*
+//   - phone: string (optional, <= 30 chars) - phone number (private PII)
+//   - bio: string (optional, <= 500 chars) - user bio
+//   - defaultShippingAddress: map (optional, keys: fullName, address, city, phone)
+//   - wishlist: list of numbers (optional, <= 200 items)
+//   - favorites: list of numbers (optional, <= 200 items)
+//   - isPlusMember: bool (optional, server-managed, immutable by clients)
+//   - role: string (optional, server-managed, immutable by clients)
+//   - socialProvider: string (optional, <= 32 chars)
+//   - petProfiles: list of maps (optional, <= 50 items)
+//   - medicineReminders: list of maps (optional, <= 200 items)
+//   - vaccinations: list of maps (optional, <= 200 items)
+//   - notifications: list of maps (optional, <= 100 items)
+//   - orderHistory: list of maps (optional, <= 50 items, server-managed)
+//
+// Subcollection: users/{userId}/notifications/{notifId}
+// Fields:
+//   - id: string, userId: number|string, title: string, message: string, type: string,
+//     isRead: bool (client may only mark isRead = true), createdAt: string, timestamp: string, metadata: map
+//
+// Collection: orders/{orderId}
+// Fields:
+//   - orderId: string, userId: number|string, userEmail: string, firebaseUid: string,
+//     status: string, total: number, items: list, statusHistory: list, trackingNumber: string
+//   - Client access: owner read-only; writes are strictly server Admin SDK only.
+//
+// Collection: articles/{articleId} & articles/{articleId}/comments/{commentId}
+//   - Public blog engagement counters and comments (preserves existing public functionality).
+//
+// Collection: questions/{questionId}
+//   - Public visitor Q&A questions (private email strictly forbidden in stored documents).
+//
+// ===============================================================
+
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Article engagement data (likes, views, comments)
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isAuthenticated()
+        && request.auth.token.email_verified == true
+        && (
+          request.auth.token.email == 'petbhaibd@gmail.com'
+          || request.auth.token.email == 'rsrezaul55@gmail.com'
+        );
+    }
+
+    function isValidOptionalStringField(data, field, maxLen) {
+      return !(field in data)
+        || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidOptionalListField(data, field, maxLen) {
+      return !(field in data)
+        || (data[field] is list && data[field].size() <= maxLen);
+    }
+
+    function isValidShippingAddress(data) {
+      return !('defaultShippingAddress' in data)
+        || (
+          data.defaultShippingAddress is map
+          && data.defaultShippingAddress.keys().hasOnly(['fullName', 'address', 'city', 'phone'])
+          && (!('fullName' in data.defaultShippingAddress) || (data.defaultShippingAddress.fullName is string && data.defaultShippingAddress.fullName.size() <= 120))
+          && (!('address' in data.defaultShippingAddress) || (data.defaultShippingAddress.address is string && data.defaultShippingAddress.address.size() <= 240))
+          && (!('city' in data.defaultShippingAddress) || (data.defaultShippingAddress.city is string && data.defaultShippingAddress.city.size() <= 80))
+          && (!('phone' in data.defaultShippingAddress) || (data.defaultShippingAddress.phone is string && data.defaultShippingAddress.phone.size() <= 30))
+        );
+    }
+
+    function isValidAvatarField(data) {
+      return !('profilePictureUrl' in data)
+        || (
+          data.profilePictureUrl is string
+          && data.profilePictureUrl.size() <= 250000
+          && (
+            data.profilePictureUrl == ''
+            || data.profilePictureUrl.matches('^https://.*')
+            || data.profilePictureUrl.matches('^http://.*')
+            || data.profilePictureUrl.matches('^data:image/.*')
+          )
+        );
+    }
+
+    function isValidUserProfile(data, userId) {
+      let allowedKeys = [
+        'id',
+        'name',
+        'email',
+        'createdAt',
+        'updatedAt',
+        'firebaseUid',
+        'profilePictureUrl',
+        'phone',
+        'bio',
+        'defaultShippingAddress',
+        'wishlist',
+        'favorites',
+        'isPlusMember',
+        'role',
+        'socialProvider',
+        'petProfiles',
+        'medicineReminders',
+        'vaccinations',
+        'notifications',
+        'orderHistory'
+      ];
+      return data.keys().hasOnly(allowedKeys)
+        && (!('name' in data) || (data.name is string && data.name.size() >= 1 && data.name.size() <= 100))
+        && isValidOptionalStringField(data, 'email', 254)
+        && isValidOptionalStringField(data, 'createdAt', 64)
+        && isValidOptionalStringField(data, 'updatedAt', 64)
+        && (!('firebaseUid' in data) || (data.firebaseUid is string && data.firebaseUid == userId))
+        && isValidAvatarField(data)
+        && isValidOptionalStringField(data, 'phone', 30)
+        && isValidOptionalStringField(data, 'bio', 500)
+        && isValidShippingAddress(data)
+        && isValidOptionalListField(data, 'wishlist', 200)
+        && isValidOptionalListField(data, 'favorites', 200)
+        && isValidOptionalStringField(data, 'socialProvider', 32)
+        && isValidOptionalListField(data, 'petProfiles', 50)
+        && isValidOptionalListField(data, 'medicineReminders', 200)
+        && isValidOptionalListField(data, 'vaccinations', 200)
+        && isValidOptionalListField(data, 'notifications', 100)
+        && isValidOptionalListField(data, 'orderHistory', 50);
+    }
+
+    function clientCannotSetPrivilegedOnCreate(data) {
+      return (!('role' in data) || data.role == 'customer')
+        && (!('isPlusMember' in data) || data.isPlusMember == false)
+        && !('orderHistory' in data);
+    }
+
+    function clientCannotEscalatePrivilegesOnUpdate() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      return !changed.hasAny(['role', 'isPlusMember', 'orderHistory', 'createdAt', 'firebaseUid']);
+    }
+
+    function isOrderOwner() {
+      return isAuthenticated()
+        && (
+          (resource.data.firebaseUid is string && resource.data.firebaseUid == request.auth.uid)
+          || (
+            request.auth.token.email_verified == true
+            && resource.data.userEmail is string
+            && resource.data.userEmail == request.auth.token.email
+          )
+        );
+    }
+
+    // ===============================================================
+    // User Profiles & Private Subcollections (Strictly Owner-Only)
+    // ===============================================================
+
+    match /users/{userId} {
+      // Strictly owner-only read to prevent any PII exposure
+      allow read: if isOwner(userId);
+
+      allow create: if isOwner(userId)
+        && isValidUserProfile(request.resource.data, userId)
+        && clientCannotSetPrivilegedOnCreate(request.resource.data);
+
+      allow update: if isOwner(userId)
+        && isValidUserProfile(request.resource.data, userId)
+        && clientCannotEscalatePrivilegesOnUpdate();
+
+      // Account deletion must go through verified backend API
+      allow delete: if false;
+
+      match /notifications/{notifId} {
+        allow read: if isOwner(userId);
+        // Clients may only mark their own notifications as read
+        allow update: if isOwner(userId)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead'])
+          && request.resource.data.isRead is bool;
+        allow create, delete: if false;
+      }
+    }
+
+    // ===============================================================
+    // Orders (Owner Read-Only for Live Tracking, Server-Only Writes)
+    // ===============================================================
+
+    match /orders/{orderId} {
+      allow read: if isOrderOwner() || isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // ===============================================================
+    // Admin Live Feed & Inventory (Admin Read-Only)
+    // ===============================================================
+
+    match /system/{docId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    match /inventory/{productId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // Article Engagement Data (Likes, Views, Comments)
+    // ===============================================================
+
     match /articles/{articleId} {
       // Anyone can read engagement counts
       allow read: if true;
@@ -28,7 +254,10 @@ service cloud.firestore {
       }
     }
 
-    // Public visitor Q&A questions (private email is stripped before sync)
+    // ===============================================================
+    // Public Visitor Q&A Questions (Private Email Strictly Excluded)
+    // ===============================================================
+
     match /questions/{questionId} {
       allow read: if true;
       allow create: if request.resource.data.question is string
@@ -41,6 +270,14 @@ service cloud.firestore {
           && !('email' in request.resource.data)
         );
       allow delete: if request.auth != null;
+    }
+
+    // ===============================================================
+    // Default Deny Everything Else
+    // ===============================================================
+
+    match /{document=**} {
+      allow read, write: if false;
     }
   }
 }

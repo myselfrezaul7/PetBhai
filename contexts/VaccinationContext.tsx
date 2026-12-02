@@ -1,10 +1,6 @@
-import { safeStorage, safeSessionStorage } from '../lib/storage';
-import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
-import type { Pet, VaccinationRecord } from '../types';
-import { useAuth } from './AuthContext';
-
-const PETS_STORAGE_KEY = 'petbhai_pets';
-const VACCINATIONS_STORAGE_KEY = 'petbhai_vaccinations';
+import React, { createContext, useContext, useCallback, useMemo } from 'react';
+import type { Pet, PetType, VaccinationRecord } from '../types';
+import { usePetManagement, type PetProfile } from './PetManagementContext';
 
 interface VaccinationContextType {
   pets: Pet[];
@@ -23,203 +19,146 @@ interface VaccinationContextType {
 
 const VaccinationContext = createContext<VaccinationContextType | undefined>(undefined);
 
-// Generate unique ID
-const generateId = () => `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+const generateTempId = () => `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
 
-// Load from safeStorage
-const loadPets = (userId: number | undefined): Pet[] => {
-  if (!userId) return [];
-  try {
-    const stored = safeStorage.getItem(`${PETS_STORAGE_KEY}_${userId}`);
-    return stored ? JSON.parse(stored) : [];
-  } catch {
-    return [];
-  }
+const mapPetProfileToLegacyPet = (pet: PetProfile): Pet => {
+  const normalizedType: PetType =
+    pet.type === 'dog' || pet.type === 'cat' || pet.type === 'bird' ? pet.type : 'other';
+  return {
+    id: pet.id,
+    name: pet.name,
+    type: normalizedType,
+    breed: pet.breed,
+    birthDate: pet.birthDate,
+    imageUrl: pet.imageUrl,
+    createdAt: pet.createdAt,
+  };
 };
 
-const loadVaccinations = (userId: number | undefined): VaccinationRecord[] => {
-  if (!userId) return [];
-  try {
-    const stored = safeStorage.getItem(`${VACCINATIONS_STORAGE_KEY}_${userId}`);
-    return stored ? JSON.parse(stored) : [];
-  } catch {
-    return [];
-  }
-};
-
+/**
+ * Backward-compatible VaccinationProvider backed directly by the unified,
+ * backend + Firestore synced PetManagementContext so pets and vaccinations stay
+ * 100% synchronized across VaccinationReminder, ProfilePage, and PetDashboardPage.
+ */
 export const VaccinationProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { currentUser } = useAuth();
-  const [pets, setPets] = useState<Pet[]>([]);
-  const [vaccinations, setVaccinations] = useState<VaccinationRecord[]>([]);
+  const petMgmt = usePetManagement();
 
-  // Load data when user changes
-  useEffect(() => {
-    if (currentUser?.id) {
-      setPets(loadPets(currentUser.id));
-      setVaccinations(loadVaccinations(currentUser.id));
-    } else {
-      setPets([]);
-      setVaccinations([]);
-    }
-  }, [currentUser?.id]);
+  const pets = useMemo(() => petMgmt.pets.map(mapPetProfileToLegacyPet), [petMgmt.pets]);
 
-  // Save pets to safeStorage
-  useEffect(() => {
-    if (currentUser?.id) {
-      try {
-        safeStorage.setItem(`${PETS_STORAGE_KEY}_${currentUser.id}`, JSON.stringify(pets));
-      } catch (e) {
-        console.warn('Failed to save pets to safeStorage', e);
-      }
-    }
-  }, [pets, currentUser?.id]);
+  const addPet = useCallback(
+    (petData: Omit<Pet, 'id' | 'createdAt'>): Pet => {
+      const tempPet: Pet = {
+        ...petData,
+        id: generateTempId(),
+        createdAt: new Date().toISOString(),
+      };
+      void petMgmt
+        .addPet({
+          name: petData.name,
+          type: petData.type,
+          breed: petData.breed,
+          birthDate: petData.birthDate,
+          imageUrl: petData.imageUrl,
+          gender: 'unknown',
+          activityLevel: 'medium',
+        })
+        .catch(() => {});
+      return tempPet;
+    },
+    [petMgmt]
+  );
 
-  // Save vaccinations to safeStorage
-  useEffect(() => {
-    if (currentUser?.id) {
-      try {
-        safeStorage.setItem(
-          `${VACCINATIONS_STORAGE_KEY}_${currentUser.id}`,
-          JSON.stringify(vaccinations)
-        );
-      } catch (e) {
-        console.warn('Failed to save vaccinations to safeStorage', e);
-      }
-    }
-  }, [vaccinations, currentUser?.id]);
+  const updatePet = useCallback(
+    (id: string, updates: Partial<Pet>) => {
+      void petMgmt
+        .updatePet(id, {
+          name: updates.name,
+          type: updates.type,
+          breed: updates.breed,
+          birthDate: updates.birthDate,
+          imageUrl: updates.imageUrl,
+        })
+        .catch(() => {});
+    },
+    [petMgmt]
+  );
 
-  const addPet = useCallback((petData: Omit<Pet, 'id' | 'createdAt'>): Pet => {
-    const newPet: Pet = {
-      ...petData,
-      id: generateId(),
-      createdAt: new Date().toISOString(),
-    };
-    setPets((prev) => [...prev, newPet]);
-    return newPet;
-  }, []);
-
-  const updatePet = useCallback((id: string, updates: Partial<Pet>) => {
-    setPets((prev) => prev.map((pet) => (pet.id === id ? { ...pet, ...updates } : pet)));
-  }, []);
-
-  const deletePet = useCallback((id: string) => {
-    setPets((prev) => prev.filter((pet) => pet.id !== id));
-    // Also delete associated vaccinations
-    setVaccinations((prev) => prev.filter((v) => v.petId !== id));
-  }, []);
+  const deletePet = useCallback(
+    (id: string) => {
+      void petMgmt.deletePet(id).catch(() => {});
+    },
+    [petMgmt]
+  );
 
   const addVaccination = useCallback(
     (vaccinationData: Omit<VaccinationRecord, 'id'>): VaccinationRecord => {
-      const newVaccination: VaccinationRecord = {
+      const tempRecord: VaccinationRecord = {
         ...vaccinationData,
-        id: generateId(),
+        id: generateTempId(),
       };
-      setVaccinations((prev) => [...prev, newVaccination]);
-      return newVaccination;
+      void petMgmt.addVaccination(vaccinationData).catch(() => {});
+      return tempRecord;
     },
-    []
+    [petMgmt]
   );
 
-  const updateVaccination = useCallback((id: string, updates: Partial<VaccinationRecord>) => {
-    setVaccinations((prev) => prev.map((v) => (v.id === id ? { ...v, ...updates } : v)));
-  }, []);
-
-  const deleteVaccination = useCallback((id: string) => {
-    setVaccinations((prev) => prev.filter((v) => v.id !== id));
-  }, []);
-
-  const getUpcomingVaccinations = useCallback(
-    (daysAhead: number = 30): VaccinationRecord[] => {
-      const now = new Date();
-      const futureDate = new Date();
-      futureDate.setDate(futureDate.getDate() + daysAhead);
-
-      return vaccinations
-        .filter((v) => {
-          if (v.isCompleted) return false;
-          const dueDate = new Date(v.nextDueDate);
-          return dueDate >= now && dueDate <= futureDate;
-        })
-        .sort((a, b) => new Date(a.nextDueDate).getTime() - new Date(b.nextDueDate).getTime());
+  const updateVaccination = useCallback(
+    (id: string, updates: Partial<VaccinationRecord>) => {
+      void petMgmt.updateVaccination(id, updates).catch(() => {});
     },
-    [vaccinations]
+    [petMgmt]
   );
 
-  const getOverdueVaccinations = useCallback((): VaccinationRecord[] => {
-    const now = new Date();
-    return vaccinations
-      .filter((v) => {
-        if (v.isCompleted) return false;
-        const dueDate = new Date(v.nextDueDate);
-        return dueDate < now;
-      })
-      .sort((a, b) => new Date(a.nextDueDate).getTime() - new Date(b.nextDueDate).getTime());
-  }, [vaccinations]);
-
-  const getPetVaccinations = useCallback(
-    (petId: string): VaccinationRecord[] => {
-      return vaccinations
-        .filter((v) => v.petId === petId)
-        .sort((a, b) => new Date(b.dateGiven).getTime() - new Date(a.dateGiven).getTime());
+  const deleteVaccination = useCallback(
+    (id: string) => {
+      void petMgmt.deleteVaccination(id).catch(() => {});
     },
-    [vaccinations]
+    [petMgmt]
   );
 
-  const markVaccinationComplete = useCallback((id: string, nextDueDate?: string) => {
-    setVaccinations((prev) => {
-      const updated = prev.map((v) => {
-        if (v.id !== id) return v;
-        return { ...v, isCompleted: true };
-      });
-
-      // If a next due date is specified, create a new record
+  const markVaccinationComplete = useCallback(
+    (id: string, nextDueDate?: string) => {
+      let nextBoosterDays = 365;
       if (nextDueDate) {
-        const original = prev.find((v) => v.id === id);
-        if (original) {
-          const newRecord: VaccinationRecord = {
-            id: generateId(),
-            petId: original.petId,
-            vaccineName: original.vaccineName,
-            dateGiven: new Date().toISOString(),
-            nextDueDate: nextDueDate,
-            vetName: original.vetName,
-            isCompleted: false,
-          };
-          return [...updated, newRecord];
+        const diffDays = Math.round(
+          (new Date(nextDueDate).getTime() - Date.now()) / (1000 * 60 * 60 * 24)
+        );
+        if (Number.isFinite(diffDays) && diffDays >= 7 && diffDays <= 1095) {
+          nextBoosterDays = diffDays;
         }
       }
-
-      return updated;
-    });
-  }, []);
+      void petMgmt.markVaccinationComplete(id, nextBoosterDays).catch(() => {});
+    },
+    [petMgmt]
+  );
 
   const value = useMemo(
     () => ({
       pets,
-      vaccinations,
+      vaccinations: petMgmt.vaccinations,
       addPet,
       updatePet,
       deletePet,
       addVaccination,
       updateVaccination,
       deleteVaccination,
-      getUpcomingVaccinations,
-      getOverdueVaccinations,
-      getPetVaccinations,
+      getUpcomingVaccinations: petMgmt.getUpcomingVaccinations,
+      getOverdueVaccinations: petMgmt.getOverdueVaccinations,
+      getPetVaccinations: petMgmt.getPetVaccinations,
       markVaccinationComplete,
     }),
     [
       pets,
-      vaccinations,
+      petMgmt.vaccinations,
+      petMgmt.getUpcomingVaccinations,
+      petMgmt.getOverdueVaccinations,
+      petMgmt.getPetVaccinations,
       addPet,
       updatePet,
       deletePet,
       addVaccination,
       updateVaccination,
       deleteVaccination,
-      getUpcomingVaccinations,
-      getOverdueVaccinations,
-      getPetVaccinations,
       markVaccinationComplete,
     ]
   );
