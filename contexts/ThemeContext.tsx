@@ -40,6 +40,17 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     root.classList.add(rawTheme);
 
     try {
+      const nativeBridge = (
+        window as unknown as {
+          PetBhaiNative?: { setSystemTheme?: (dark: boolean) => void };
+        }
+      ).PetBhaiNative;
+      nativeBridge?.setSystemTheme?.(isDark);
+    } catch {
+      // ignore on web
+    }
+
+    try {
       safeStorage.setItem('theme', rawTheme);
     } catch {
       // safeStorage might be disabled

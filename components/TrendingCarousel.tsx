@@ -140,20 +140,46 @@ interface TrendingCarouselProps {
 const TrendingCarousel: React.FC<TrendingCarouselProps> = ({ articles }) => {
   const { language } = useLanguage();
   const isBn = language === 'bn';
+  const sectionRef = useRef<HTMLElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [activeIndex, setActiveIndex] = useState(0);
   const [isPaused, setIsPaused] = useState(false);
+  const [isInView, setIsInView] = useState(true);
+  const [isDocVisible, setIsDocVisible] = useState(
+    () => typeof document === 'undefined' || document.visibilityState === 'visible'
+  );
   const activeIndexRef = useRef(0);
   const touchPauseTimeoutRef = useRef<number | null>(null);
   activeIndexRef.current = activeIndex;
 
   useEffect(() => {
+    const handleVisibility = () => {
+      setIsDocVisible(document.visibilityState === 'visible');
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
     return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
       if (touchPauseTimeoutRef.current !== null) {
         window.clearTimeout(touchPauseTimeoutRef.current);
       }
     };
   }, []);
+
+  useEffect(() => {
+    const el = sectionRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (entry) {
+          setIsInView(entry.isIntersecting);
+        }
+      },
+      { threshold: 0.1 }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [articles.length]);
 
   // Sort by featured priority first, then actual reader/view count, then newest date
   const trendingArticles = useMemo(() => {
@@ -210,9 +236,9 @@ const TrendingCarousel: React.FC<TrendingCarouselProps> = ({ articles }) => {
     setActiveIndex(Math.min(Math.max(0, index), trendingArticles.length - 1));
   };
 
-  // Auto-play scroll every 4.5 seconds with pause/resume support
+  // Auto-play scroll every 4.5 seconds only while visible on-screen and app is active
   useEffect(() => {
-    if (isPaused || trendingArticles.length <= 1) return;
+    if (isPaused || !isInView || !isDocVisible || trendingArticles.length <= 1) return;
 
     const interval = setInterval(() => {
       const nextIndex = (activeIndexRef.current + 1) % trendingArticles.length;
@@ -220,12 +246,13 @@ const TrendingCarousel: React.FC<TrendingCarouselProps> = ({ articles }) => {
     }, 4500);
 
     return () => clearInterval(interval);
-  }, [isPaused, trendingArticles.length]);
+  }, [isPaused, isInView, isDocVisible, trendingArticles.length]);
 
   if (trendingArticles.length === 0) return null;
 
   return (
     <section
+      ref={sectionRef}
       aria-label={isBn ? 'জনপ্রিয় লেখাগুলো' : 'Trending Stories'}
       className="mb-10 md:mb-12 relative"
       onMouseEnter={() => setIsPaused(true)}

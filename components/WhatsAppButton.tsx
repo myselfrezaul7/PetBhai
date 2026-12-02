@@ -54,7 +54,15 @@ const WhatsAppButton: React.FC<WhatsAppButtonProps> = ({
 
   const handleSendMessage = () => {
     const encodedMessage = encodeURIComponent(message);
-    window.open(`https://wa.me/${phoneNumber}?text=${encodedMessage}`, '_blank');
+    const targetUrl = `https://wa.me/${phoneNumber}?text=${encodedMessage}`;
+    const nativeBridge = (
+      window as unknown as { PetBhaiNative?: { openExternalUrl?: (url: string) => void } }
+    ).PetBhaiNative;
+    if (typeof nativeBridge?.openExternalUrl === 'function') {
+      nativeBridge.openExternalUrl(targetUrl);
+    } else {
+      window.open(targetUrl, '_blank', 'noopener,noreferrer');
+    }
     setIsOpen(false);
   };
 
@@ -148,7 +156,7 @@ const WhatsAppButton: React.FC<WhatsAppButtonProps> = ({
       {/* Floating WhatsApp Button */}
       <button
         onClick={() => setIsOpen(!isOpen)}
-        className={`fixed right-5 z-30 flex h-11 w-11 items-center justify-center rounded-full shadow-xl transition-all duration-300 focus:outline-none focus:ring-4 focus:ring-green-300 hover:scale-110 active:scale-95 bottom-[calc(9.25rem+var(--safe-bottom))] md:bottom-24 md:h-14 md:w-14 ${
+        className={`${!isOpen ? 'hide-on-keyboard ' : ''}fixed right-5 z-30 flex h-11 w-11 items-center justify-center rounded-full shadow-xl transition-all duration-300 focus:outline-none focus:ring-4 focus:ring-green-300 hover:scale-110 active:scale-95 bottom-[calc(9.25rem+var(--safe-bottom))] md:bottom-24 md:h-14 md:w-14 ${
           isOpen ? 'bg-slate-600 hover:bg-slate-700' : 'bg-[#25D366] hover:bg-[#128C7E]'
         }`}
         aria-label={isOpen ? 'Close WhatsApp chat' : 'Open WhatsApp chat'}

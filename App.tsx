@@ -1,5 +1,6 @@
 import React, { Suspense, lazy, useEffect, useRef } from 'react';
 import { BrowserRouter, Navigate, Routes, Route, useLocation, useNavigate } from 'react-router-dom';
+import { LazyMotion, domAnimation, MotionConfig } from 'framer-motion';
 import ErrorBoundary from './components/ErrorBoundary';
 import BlogErrorBoundary from './components/BlogErrorBoundary';
 import Header from './components/Header';
@@ -618,6 +619,21 @@ const AppContent: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    // Signal native Android SplashScreen to dismiss cleanly right after first React paint
+    let raf1 = 0;
+    let raf2 = 0;
+    raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => {
+        try {
+          (
+            window as unknown as { PetBhaiNative?: { onAppReady?: () => void } }
+          ).PetBhaiNative?.onAppReady?.();
+        } catch {
+          // ignore
+        }
+      });
+    });
+
     let timeoutId: number | null = null;
     let idleId: number | null = null;
 
@@ -632,12 +648,62 @@ const AppContent: React.FC = () => {
     }
 
     return () => {
+      window.cancelAnimationFrame(raf1);
+      window.cancelAnimationFrame(raf2);
       if (idleId !== null && 'cancelIdleCallback' in window) {
         window.cancelIdleCallback(idleId);
       }
       if (timeoutId !== null) {
         clearTimeout(timeoutId);
       }
+    };
+  }, []);
+
+  useEffect(() => {
+    // Keep focused inputs visible and toggle keyboard-open fallback on mobile viewports
+    const isEditable = (el: EventTarget | null): el is HTMLElement => {
+      if (!(el instanceof HTMLElement)) return false;
+      const tag = el.tagName;
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
+    };
+
+    let focusTimer: number | null = null;
+    const handleFocusIn = (event: FocusEvent) => {
+      const target = event.target;
+      if (!isEditable(target)) return;
+      if (focusTimer !== null) window.clearTimeout(focusTimer);
+      focusTimer = window.setTimeout(() => {
+        try {
+          const rect = target.getBoundingClientRect();
+          const viewportHeight = window.visualViewport?.height || window.innerHeight;
+          if (rect.bottom > viewportHeight - 16 || rect.top < 72) {
+            target.scrollIntoView({ block: 'center', behavior: 'auto' });
+          }
+        } catch {
+          // ignore
+        }
+      }, 220);
+    };
+
+    const vv = window.visualViewport;
+    let maxHeight = window.innerHeight;
+    const handleViewportResize = () => {
+      if (!vv) return;
+      if (vv.height > maxHeight) maxHeight = vv.height;
+      // Only toggle via visualViewport when not managed by native Android insets listener
+      if (!isNativeApp()) {
+        const kbOpen = maxHeight - vv.height > 140;
+        document.documentElement.classList.toggle('keyboard-open', kbOpen);
+      }
+    };
+
+    document.addEventListener('focusin', handleFocusIn, { passive: true });
+    vv?.addEventListener('resize', handleViewportResize);
+
+    return () => {
+      if (focusTimer !== null) window.clearTimeout(focusTimer);
+      document.removeEventListener('focusin', handleFocusIn);
+      vv?.removeEventListener('resize', handleViewportResize);
     };
   }, []);
 
@@ -715,7 +781,7 @@ const AppContent: React.FC = () => {
       <GlobalCartElements />
       <Suspense fallback={null}>
         <WhatsAppButton />
-        {consent === 'all' && <MessengerPlugin />}
+        {!isNativeApp() && consent === 'all' && <MessengerPlugin />}
       </Suspense>
       <PWAInstallBanner />
       <BottomNav />
@@ -732,11 +798,15 @@ const AppContent: React.FC = () => {
 
 function App() {
   return (
-    <AppProviders>
-      <BrowserRouter>
-        <AppContent />
-      </BrowserRouter>
-    </AppProviders>
+    <LazyMotion features={domAnimation}>
+      <MotionConfig reducedMotion="user">
+        <AppProviders>
+          <BrowserRouter>
+            <AppContent />
+          </BrowserRouter>
+        </AppProviders>
+      </MotionConfig>
+    </LazyMotion>
   );
 }
 

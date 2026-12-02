@@ -1,9 +1,45 @@
-import React, { createContext, useState, useContext, useEffect, useMemo, useCallback } from 'react';
+import React, {
+  createContext,
+  useState,
+  useContext,
+  useEffect,
+  useMemo,
+  useCallback,
+  useRef,
+} from 'react';
 import type { Article } from '../types';
 import { normalizeArticle } from '../lib/articleUtils';
 import { seedArticlesEngagement } from '../services/blogEngagement';
 import { apiRequest, getErrorMessage, ApiRequestError } from '../services/apiClient';
-import { safeSessionStorage } from '../lib/storage';
+import { safeStorage, safeSessionStorage } from '../lib/storage';
+
+const ARTICLES_CACHE_KEY = 'petbhai_articles_cache';
+const REFETCH_COOLDOWN_MS = 60 * 1000;
+
+const readCachedArticles = (): Article[] => {
+  try {
+    const raw =
+      safeStorage.getItem(ARTICLES_CACHE_KEY) || safeSessionStorage.getItem(ARTICLES_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const normalized = parsed.filter(Boolean).map(normalizeArticle);
+    seedArticlesEngagement(normalized);
+    return normalized;
+  } catch {
+    return [];
+  }
+};
+
+const persistArticlesCache = (data: Article[]) => {
+  try {
+    const serialized = JSON.stringify(data);
+    safeStorage.setItem(ARTICLES_CACHE_KEY, serialized);
+    safeSessionStorage.setItem(ARTICLES_CACHE_KEY, serialized);
+  } catch {
+    /* ignore storage quota errors */
+  }
+};
 
 interface ArticleContextType {
   articles: Article[];
@@ -16,9 +52,10 @@ interface ArticleContextType {
 const ArticleContext = createContext<ArticleContextType | undefined>(undefined);
 
 export const ArticleProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [articles, setArticles] = useState<Article[]>([]);
-  const [loading, setLoading] = useState<boolean>(true);
+  const [articles, setArticles] = useState<Article[]>(() => readCachedArticles());
+  const [loading, setLoading] = useState<boolean>(() => readCachedArticles().length === 0);
   const [error, setError] = useState<string | null>(null);
+  const lastFetchedAtRef = useRef<number>(0);
 
   const fetchArticles = useCallback(async (silent = false, retryCount = 0) => {
     try {
@@ -29,13 +66,8 @@ export const ArticleProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
       seedArticlesEngagement(normalizedData);
       setArticles(normalizedData);
-
-      // Save to cache
-      try {
-        safeSessionStorage.setItem('petbhai_articles_cache', JSON.stringify(normalizedData));
-      } catch (e) {
-        /* ignore storage quota errors */
-      }
+      lastFetchedAtRef.current = Date.now();
+      persistArticlesCache(normalizedData);
 
       if (!silent) setError(null);
     } catch (err) {
@@ -44,28 +76,14 @@ export const ArticleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const retryable = isApiError ? err.retryable : true;
 
       if (retryCount < 1 && (retryable || !isApiError)) {
-        console.log(`Retrying fetch (Attempt ${retryCount + 1})...`);
         setTimeout(() => fetchArticles(silent, retryCount + 1), 2000);
         return;
       }
 
-      // Try falling back to cache
-      let cachedData = null;
-      try {
-        const cachedString = safeSessionStorage.getItem('petbhai_articles_cache');
-        if (cachedString) {
-          cachedData = JSON.parse(cachedString);
-        }
-      } catch (e) {
-        /* parse error */
-      }
-
-      if (cachedData && Array.isArray(cachedData) && cachedData.length > 0) {
-        console.log('Using cached articles as fallback');
-        const normalizedCached = cachedData.filter(Boolean).map(normalizeArticle);
-        seedArticlesEngagement(normalizedCached);
-        setArticles(normalizedCached);
-        if (!silent) setError(null); // Clear error since we have cached data
+      const cached = readCachedArticles();
+      if (cached.length > 0) {
+        setArticles(cached);
+        if (!silent) setError(null);
       } else if (!silent || (!retryable && isApiError)) {
         setError(getErrorMessage(err, 'Failed to load articles. Please try again.'));
         setArticles([]);
@@ -76,25 +94,31 @@ export const ArticleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, []);
 
   useEffect(() => {
-    fetchArticles();
+    void fetchArticles(readCachedArticles().length > 0);
   }, [fetchArticles]);
 
   useEffect(() => {
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        void fetchArticles(true);
-      }
+    const refreshIfStale = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (Date.now() - lastFetchedAtRef.current < REFETCH_COOLDOWN_MS) return;
+      void fetchArticles(true);
     };
-    const handleFocus = () => void fetchArticles(true);
 
-    window.addEventListener('visibilitychange', handleVisibilityChange);
-    window.addEventListener('focus', handleFocus);
+    document.addEventListener('visibilitychange', refreshIfStale);
+    window.addEventListener('focus', refreshIfStale);
 
-    const intervalId = setInterval(() => void fetchArticles(true), 5 * 60 * 1000);
+    const intervalId = setInterval(
+      () => {
+        if (document.visibilityState === 'visible') {
+          void fetchArticles(true);
+        }
+      },
+      5 * 60 * 1000
+    );
 
     return () => {
-      window.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', refreshIfStale);
+      window.removeEventListener('focus', refreshIfStale);
       clearInterval(intervalId);
     };
   }, [fetchArticles]);

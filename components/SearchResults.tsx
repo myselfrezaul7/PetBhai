@@ -13,6 +13,7 @@ import {
 import { useCart } from '../contexts/CartContext';
 import { useLanguage } from '../contexts/LanguageContext';
 import { getResponsiveImageSizes, handleImageError } from '../lib/imageUtils';
+import { useHaptics } from '../hooks/useHaptics';
 
 interface PageResult {
   name: string;
@@ -51,11 +52,13 @@ const SearchResults: React.FC<SearchResultsProps> = ({
 }) => {
   const { cartItems } = useCart();
   const { t } = useLanguage();
+  const { hapticLight } = useHaptics();
   const [activeFilter, setActiveFilter] = React.useState<
     'All' | 'Products' | 'Vets' | 'Animals' | 'Articles'
   >('All');
 
   const handleResultClick = () => {
+    hapticLight();
     onSelectResult?.();
     onClose();
   };

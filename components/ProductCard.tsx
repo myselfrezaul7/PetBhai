@@ -8,6 +8,7 @@ import { ShoppingCartIcon, EyeIcon } from './icons';
 import StockBadge from './StockBadge';
 import { useLanguage } from '../contexts/LanguageContext';
 import { getResponsiveImageSizes, handleImageError } from '../lib/imageUtils';
+import { useHaptics } from '../hooks/useHaptics';
 
 interface ProductCardProps {
   product: Product;
@@ -21,6 +22,7 @@ const ProductCard: React.FC<ProductCardProps> = ({ product, onQuickView, variant
   const { currentUser, addToWishlist, removeFromWishlist } = useAuth();
   const toast = useToast();
   const navigate = useNavigate();
+  const { hapticLight, hapticSuccess } = useHaptics();
   const [isAdding, setIsAdding] = useState(false);
   const addingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -29,6 +31,7 @@ const ProductCard: React.FC<ProductCardProps> = ({ product, onQuickView, variant
   const handleWishlistClick = (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
+    hapticLight();
     if (!currentUser) {
       toast.info('Please log in to save items to your wishlist.');
       navigate('/login');
@@ -63,22 +66,24 @@ const ProductCard: React.FC<ProductCardProps> = ({ product, onQuickView, variant
 
       if (isAdding || isOutOfStock) return;
 
+      hapticSuccess();
       setIsAdding(true);
       addToCart(product);
       addingTimerRef.current = setTimeout(() => setIsAdding(false), 800);
     },
-    [addToCart, product, isAdding, isOutOfStock]
+    [addToCart, hapticSuccess, product, isAdding, isOutOfStock]
   );
 
   const handleQuickViewClick = useCallback(
     (e: React.MouseEvent) => {
       e.preventDefault();
       e.stopPropagation();
+      hapticLight();
       if (onQuickView) {
         onQuickView(product);
       }
     },
-    [onQuickView, product]
+    [hapticLight, onQuickView, product]
   );
 
   if (variant === 'mobile-list') {

@@ -24,7 +24,7 @@
     "test:coverage": "jest --coverage",
     "prepare": "husky",
     "validate:encoding": "node scripts/validate-encoding.cjs",
-    "android:sync": "npm run build && npx cap sync",
+    "android:sync": "npm run build && npx cap sync && node scripts/optimize-android-assets.cjs",
     "android:open": "npx cap open android",
     "android:run": "npx cap run android"
   },

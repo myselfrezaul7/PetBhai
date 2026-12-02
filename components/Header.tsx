@@ -268,38 +268,24 @@ const Header: React.FC = () => {
     }
   };
 
-  // Lock body scroll when mobile menu or mobile search overlay is open
+  // Lock page scroll when mobile menu or mobile search overlay is open without
+  // setting body position:fixed (which causes layout jumps during Android WebView IME resize)
   useEffect(() => {
     if (!isMenuOpen && !isSearchOpen) {
       return;
     }
 
+    const html = document.documentElement;
     const body = document.body;
-    const scrollY = window.scrollY;
-    const previousStyles = {
-      overflow: body.style.overflow,
-      position: body.style.position,
-      top: body.style.top,
-      left: body.style.left,
-      right: body.style.right,
-      width: body.style.width,
-    };
+    const prevHtmlOverflow = html.style.overflow;
+    const prevBodyOverflow = body.style.overflow;
 
+    html.style.overflow = 'hidden';
     body.style.overflow = 'hidden';
-    body.style.position = 'fixed';
-    body.style.top = `-${scrollY}px`;
-    body.style.left = '0';
-    body.style.right = '0';
-    body.style.width = '100%';
 
     return () => {
-      body.style.overflow = previousStyles.overflow;
-      body.style.position = previousStyles.position;
-      body.style.top = previousStyles.top;
-      body.style.left = previousStyles.left;
-      body.style.right = previousStyles.right;
-      body.style.width = previousStyles.width;
-      window.scrollTo(0, scrollY);
+      html.style.overflow = prevHtmlOverflow;
+      body.style.overflow = prevBodyOverflow;
     };
   }, [isMenuOpen, isSearchOpen]);
 
@@ -613,7 +599,7 @@ const Header: React.FC = () => {
   return (
     <>
       <header
-        className={`fixed top-[max(env(safe-area-inset-top),0px)] left-0 right-0 z-50 flex justify-center px-3 py-3 sm:px-4 sm:py-4 transition-all duration-300 ${
+        className={`fixed top-[var(--safe-top)] left-0 right-0 z-50 flex justify-center px-3 py-3 sm:px-4 sm:py-4 transition-all duration-300 ${
           isHeaderHidden ? '-translate-y-[120%] lg:translate-y-0' : 'translate-y-0'
         }`}
       >
@@ -879,7 +865,7 @@ const Header: React.FC = () => {
           role="dialog"
           aria-modal="true"
           aria-label="Mobile search"
-          className="safe-top safe-bottom fixed inset-0 z-50 flex flex-col bg-white dark:bg-slate-900 lg:hidden animate-fade-in"
+          className="safe-top safe-bottom fixed inset-0 z-50 flex h-[100dvh] flex-col overscroll-contain bg-white dark:bg-slate-900 lg:hidden"
         >
           <div className="flex items-center px-4 py-3 border-b border-slate-200 dark:border-slate-800 gap-2">
             <div className="relative flex-grow">

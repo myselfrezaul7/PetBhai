@@ -33,12 +33,46 @@ class RealtimeService {
   private isConnected = false;
   private isInitialized = false;
   private initialOrdersLoaded = false;
+  private visibilityListenerAttached = false;
 
   constructor() {
     if (typeof window !== 'undefined') {
+      // Only initialize local cross-tab BroadcastChannel at startup.
+      // Remote Firestore/SSE admin streams connect lazily via init() (e.g. AdminDashboard)
+      // to eliminate idle reconnect loops and battery drain for regular shoppers.
       this.initBroadcastChannel();
-      this.init();
     }
+  }
+
+  private attachVisibilityLifecycle(): void {
+    if (this.visibilityListenerAttached || typeof document === 'undefined') return;
+    this.visibilityListenerAttached = true;
+    document.addEventListener('visibilitychange', () => {
+      if (!this.isInitialized) return;
+      if (document.visibilityState === 'hidden') {
+        this.pauseRemoteStreams();
+      } else if (document.visibilityState === 'visible') {
+        this.initFirestore();
+        this.initSSE();
+      }
+    });
+  }
+
+  private pauseRemoteStreams(): void {
+    if (this.eventSource) {
+      this.eventSource.close();
+      this.eventSource = null;
+    }
+    if (this.sseReconnectTimeout) {
+      window.clearTimeout(this.sseReconnectTimeout);
+      this.sseReconnectTimeout = null;
+    }
+    this.firestoreUnsubscribers.forEach((unsub) => {
+      try {
+        unsub();
+      } catch {}
+    });
+    this.firestoreUnsubscribers = [];
   }
 
   private initBroadcastChannel(): void {
@@ -67,6 +101,11 @@ class RealtimeService {
       return;
     }
     this.isInitialized = true;
+    this.attachVisibilityLifecycle();
+
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      return;
+    }
 
     // 1. Subscribe to Firestore if configured
     this.initFirestore();
@@ -101,7 +140,7 @@ class RealtimeService {
   }
 
   private initFirestore(): void {
-    if (!isFirebaseConfigured() || !db) {
+    if (!isFirebaseConfigured() || !db || this.firestoreUnsubscribers.length > 0) {
       return;
     }
 

@@ -4,6 +4,7 @@ import type { Article } from '../types';
 import { useLanguage } from '../contexts/LanguageContext';
 import { getResponsiveImageSizes, handleBlogImageError } from '../lib/imageUtils';
 import { useArticleEngagement } from '../hooks/useArticleEngagement';
+import { useHaptics } from '../hooks/useHaptics';
 
 interface ArticleCardProps {
   article: Article;
@@ -88,6 +89,7 @@ const EngagementBar: React.FC<EngagementBarProps> = ({
   compact = false,
 }) => {
   const { t } = useLanguage();
+  const { hapticLight } = useHaptics();
   const [copied, setCopied] = useState(false);
   const copiedTimerRef = useRef<number | null>(null);
 
@@ -102,6 +104,7 @@ const EngagementBar: React.FC<EngagementBarProps> = ({
   const handleShareClick = (e: React.MouseEvent<HTMLButtonElement>) => {
     e.preventDefault();
     e.stopPropagation();
+    hapticLight();
     shareArticle(article.title || '', article.excerpt || '')
       .then((result) => {
         if (result === 'clipboard') {
@@ -128,6 +131,7 @@ const EngagementBar: React.FC<EngagementBarProps> = ({
         onClick={(e) => {
           e.preventDefault();
           e.stopPropagation();
+          hapticLight();
           toggleLike().catch(() => {});
         }}
         className={`inline-flex items-center gap-1.5 min-h-[34px] px-1.5 -ml-1.5 rounded-lg text-xs sm:text-sm font-medium transition-colors cursor-pointer group/btn ${
@@ -373,8 +377,8 @@ const ArticleCard: React.FC<ArticleCardProps> = ({ article, variant = 'default',
     return (
       <Link
         to={articleHref}
-        className="flex flex-col sm:flex-row h-full rounded-2xl overflow-hidden bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800/80 shadow-sm hover:shadow-xl hover:-translate-y-0.5 transition-all duration-300 group animate-fade-in-up"
-        style={{ animationDelay: `${index * 80}ms` }}
+        className="card-virtualized flex flex-col sm:flex-row h-full rounded-2xl overflow-hidden bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800/80 shadow-sm hover:shadow-xl hover:-translate-y-0.5 transition-all duration-300 group animate-fade-in-up"
+        style={{ animationDelay: `${Math.min(index, 5) * 40}ms` }}
       >
         {/* Dedicated Left/Top Unobstructed Thumbnail */}
         <div className="sm:w-2/5 relative overflow-hidden bg-zinc-100 dark:bg-zinc-800 aspect-[4/3] sm:aspect-square flex-shrink-0">
@@ -456,8 +460,8 @@ const ArticleCard: React.FC<ArticleCardProps> = ({ article, variant = 'default',
   return (
     <Link
       to={articleHref}
-      className="flex flex-col h-full rounded-2xl overflow-hidden bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800/80 shadow-sm hover:shadow-xl hover:-translate-y-1 transition-all duration-300 group animate-fade-in-up"
-      style={{ animationDelay: `${index * 50}ms` }}
+      className="card-virtualized flex flex-col h-full rounded-2xl overflow-hidden bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800/80 shadow-sm hover:shadow-xl hover:-translate-y-1 transition-all duration-300 group animate-fade-in-up"
+      style={{ animationDelay: `${Math.min(index, 6) * 35}ms` }}
     >
       {/* Top Unobstructed 4:3 Thumbnail Frame */}
       <div className="relative aspect-[4/3] w-full overflow-hidden bg-zinc-100 dark:bg-zinc-800 flex-shrink-0">

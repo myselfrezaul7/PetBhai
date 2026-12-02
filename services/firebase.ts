@@ -6,9 +6,18 @@ import {
   sendPasswordResetEmail as firebaseSendPasswordResetEmail,
   type Auth,
 } from 'firebase/auth';
-import { getFirestore, type Firestore } from 'firebase/firestore';
+import { getFirestore, initializeFirestore, type Firestore } from 'firebase/firestore';
 import { initializeAppCheck, ReCaptchaEnterpriseProvider } from 'firebase/app-check';
 import { getPerformance } from 'firebase/performance';
+import { Capacitor } from '@capacitor/core';
+
+const isCapacitorNative = (): boolean => {
+  try {
+    return Capacitor.isNativePlatform();
+  } catch {
+    return false;
+  }
+};
 
 const getEnvVar = (key: string): string => {
   try {
@@ -57,59 +66,70 @@ let db: Firestore | null = null;
 
 if (isFirebaseConfigured()) {
   try {
-    console.log('Initializing Firebase with authDomain:', firebaseConfig.authDomain);
+    const nativePlatform = isCapacitorNative();
     app = initializeApp(firebaseConfig);
     auth = getAuth(app);
     googleProvider = new GoogleAuthProvider();
-    db = getFirestore(app);
+    // On Capacitor Android/iOS (with CapacitorHttp enabled), long-polling avoids
+    // WebChannel Listen stream transport reconnect loops.
+    db = nativePlatform
+      ? initializeFirestore(app, { experimentalForceLongPolling: true })
+      : getFirestore(app);
 
     if (typeof window !== 'undefined') {
-      void isSupported().then((supported) => {
-        if (supported && app) {
-          analytics = getAnalytics(app);
-        }
-      });
+      const initDeferredTelemetry = () => {
+        if (!app) return;
 
-      // Initialize App Check (Security)
-      const siteKey = getEnvVar('VITE_RECAPTCHA_ENTERPRISE_SITE_KEY').trim();
-      const lowerSiteKey = siteKey.toLowerCase();
-      const isPlaceholderSiteKey =
-        !siteKey ||
-        siteKey.startsWith('your_') ||
-        siteKey.includes('placeholder') ||
-        lowerSiteKey.startsWith('your_') ||
-        lowerSiteKey.includes('placeholder');
-      if (!isPlaceholderSiteKey) {
-        try {
-          initializeAppCheck(app, {
-            provider: new ReCaptchaEnterpriseProvider(siteKey),
-            isTokenAutoRefreshEnabled: true,
+        // Skip web Analytics/Performance in native WebView cold path or run only when idle
+        if (!nativePlatform) {
+          void isSupported().then((supported) => {
+            if (supported && app) {
+              analytics = getAnalytics(app);
+            }
           });
-          console.log('Firebase App Check initialized successfully with reCAPTCHA Enterprise');
-        } catch (appCheckError) {
-          console.error('Firebase App Check initialization failed:', appCheckError);
-        }
-      } else {
-        console.warn(
-          'Firebase App Check was not initialized: VITE_RECAPTCHA_ENTERPRISE_SITE_KEY is missing or placeholder.'
-        );
-      }
 
-      // Initialize Performance Monitoring
-      try {
-        getPerformance(app);
-        console.log('Firebase Performance Monitoring initialized successfully');
-      } catch (perfError) {
-        console.error('Firebase Performance Monitoring initialization failed:', perfError);
+          try {
+            getPerformance(app);
+          } catch (perfError) {
+            console.error('Firebase Performance Monitoring initialization failed:', perfError);
+          }
+        }
+
+        // Initialize App Check (Web reCAPTCHA Enterprise only when configured)
+        const siteKey = getEnvVar('VITE_RECAPTCHA_ENTERPRISE_SITE_KEY').trim();
+        const lowerSiteKey = siteKey.toLowerCase();
+        const isPlaceholderSiteKey =
+          !siteKey ||
+          siteKey.startsWith('your_') ||
+          siteKey.includes('placeholder') ||
+          lowerSiteKey.startsWith('your_') ||
+          lowerSiteKey.includes('placeholder');
+        if (!nativePlatform && !isPlaceholderSiteKey) {
+          try {
+            initializeAppCheck(app, {
+              provider: new ReCaptchaEnterpriseProvider(siteKey),
+              isTokenAutoRefreshEnabled: true,
+            });
+          } catch (appCheckError) {
+            console.error('Firebase App Check initialization failed:', appCheckError);
+          }
+        }
+      };
+
+      const ric = (
+        window as Window & {
+          requestIdleCallback?: (cb: IdleRequestCallback, opts?: IdleRequestOptions) => number;
+        }
+      ).requestIdleCallback;
+      if (typeof ric === 'function') {
+        ric(initDeferredTelemetry, { timeout: 3000 });
+      } else {
+        globalThis.setTimeout(initDeferredTelemetry, 2000);
       }
     }
-
-    console.log('Firebase initialized successfully');
   } catch (error) {
     console.error('Firebase initialization failed:', error);
   }
-} else {
-  console.log('Firebase not configured - Google Sign-In is unavailable');
 }
 
 export { app, auth, googleProvider, analytics, db };

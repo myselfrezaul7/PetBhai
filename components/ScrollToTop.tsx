@@ -52,7 +52,7 @@ const ScrollToTop: React.FC = () => {
     <button
       type="button"
       onClick={scrollToTop}
-      className={`fixed right-5 bottom-[calc(5.75rem+var(--safe-bottom))] md:bottom-6 w-11 h-11 md:w-12 md:h-12 bg-orange-500 text-white rounded-full shadow-lg z-30 ${
+      className={`hide-on-keyboard fixed right-5 bottom-[calc(5.75rem+var(--safe-bottom))] md:bottom-6 w-11 h-11 md:w-12 md:h-12 bg-orange-500 text-white rounded-full shadow-lg z-30 ${
         isServicesLanding ? 'hidden md:flex' : 'flex'
       } items-center justify-center transition-all duration-300 transform
         ${isVisible ? 'opacity-100 scale-100' : 'opacity-0 scale-90 pointer-events-none'}`}

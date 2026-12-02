@@ -39,6 +39,20 @@
           /* performance is read-only in some environments */
         }
       }
+      // Tag native Android Capacitor WebView before first paint for 120Hz native CSS optimizations
+      try {
+        var cap = window.Capacitor;
+        var isCapNative =
+          (cap && typeof cap.isNativePlatform === 'function' && cap.isNativePlatform()) ||
+          window.location.protocol === 'capacitor:' ||
+          (window.location.protocol === 'https:' &&
+            window.location.hostname === 'localhost' &&
+            !window.location.port) ||
+          typeof window.PetBhaiNative !== 'undefined';
+        if (isCapNative) {
+          document.documentElement.classList.add('android-native');
+        }
+      } catch (e) {}
     </script>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
@@ -124,8 +138,6 @@
       .animate-slide-up,
       .animate-scale-in,
       .animate-heartbeat {
-        will-change: transform, opacity;
-        transform: translateZ(0);
         backface-visibility: hidden;
       }
 
@@ -272,7 +284,7 @@
     <link
       rel="preload"
       as="image"
-      href="/landing-hero-mobile.webp?v=20260904"
+      href="/landing-hero-mobile.webp"
       type="image/webp"
       media="(max-width: 639px)"
       fetchpriority="high"
@@ -280,7 +292,7 @@
     <link
       rel="preload"
       as="image"
-      href="/landing-hero-desktop.webp?v=20260904"
+      href="/landing-hero-desktop.webp"
       type="image/webp"
       media="(min-width: 640px)"
       fetchpriority="high"

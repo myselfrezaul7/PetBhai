@@ -1,9 +1,18 @@
 import { safeStorage, safeSessionStorage } from '../lib/storage';
-import React, { createContext, useState, useContext, useEffect, useMemo, useCallback } from 'react';
+import React, {
+  createContext,
+  useState,
+  useContext,
+  useEffect,
+  useMemo,
+  useCallback,
+  useRef,
+} from 'react';
 import type { Product, Review } from '../types';
 import { apiRequest, getErrorMessage, ApiRequestError } from '../services/apiClient';
 
 const PRODUCTS_CACHE_KEY = 'petbhai_products_cache';
+const REFETCH_COOLDOWN_MS = 60 * 1000;
 
 const readCachedProducts = (): Product[] => {
   try {
@@ -41,6 +50,7 @@ export const ProductProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [products, setProducts] = useState<Product[]>(() => readCachedProducts());
   const [loading, setLoading] = useState<boolean>(() => readCachedProducts().length === 0);
   const [error, setError] = useState<string | null>(null);
+  const lastFetchedAtRef = useRef<number>(0);
 
   const fetchProducts = useCallback(async (silent = false) => {
     try {
@@ -50,6 +60,7 @@ export const ProductProvider: React.FC<{ children: React.ReactNode }> = ({ child
         throw new Error('Invalid products data received');
       }
       setProducts(data);
+      lastFetchedAtRef.current = Date.now();
       persistProductsCache(data);
       if (!silent) setError(null);
     } catch (err) {
@@ -75,21 +86,27 @@ export const ProductProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [fetchProducts]);
 
   useEffect(() => {
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        void fetchProducts(true);
-      }
+    const refreshIfStale = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (Date.now() - lastFetchedAtRef.current < REFETCH_COOLDOWN_MS) return;
+      void fetchProducts(true);
     };
-    const handleFocus = () => void fetchProducts(true);
 
-    window.addEventListener('visibilitychange', handleVisibilityChange);
-    window.addEventListener('focus', handleFocus);
+    document.addEventListener('visibilitychange', refreshIfStale);
+    window.addEventListener('focus', refreshIfStale);
 
-    const intervalId = setInterval(() => void fetchProducts(true), 5 * 60 * 1000);
+    const intervalId = setInterval(
+      () => {
+        if (document.visibilityState === 'visible') {
+          void fetchProducts(true);
+        }
+      },
+      5 * 60 * 1000
+    );
 
     return () => {
-      window.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', refreshIfStale);
+      window.removeEventListener('focus', refreshIfStale);
       clearInterval(intervalId);
     };
   }, [fetchProducts]);

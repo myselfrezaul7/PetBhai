@@ -17,6 +17,12 @@ const config: CapacitorConfig = {
     CapacitorCookies: {
       enabled: true,
     },
+    // Let Capacitor 8's built-in SystemBars handle edge-to-edge & IME insets cleanly
+    // without layout shifts on first paint.
+    SystemBars: {
+      insetsHandling: 'css',
+      initialViewportFitValueHint: 'cover',
+    },
   },
   android: {
     buildOptions: {
